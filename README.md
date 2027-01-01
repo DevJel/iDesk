@@ -31,6 +31,22 @@
 
 ---
 
+## Root documentation and maintainer guides
+
+The following repository-root documents provide the operational and engineering details that complement this README:
+
+| Document | Purpose |
+|---|---|
+| [DEPLOYMENT.md](./DEPLOYMENT.md) | Runtime requirements, environment configuration, persistent storage, hosting model, release and acceptance checklist |
+| [AGENTS.md](./AGENTS.md) | AI coding-agent instructions, continuation protocol, engineering priorities, and handover template |
+| [CONTRIBUTING.md](./CONTRIBUTING.md) | Local setup, change workflow, validation, commit conventions, and pull-request checklist |
+| [OPERATIONS.md](./OPERATIONS.md) | Routine operations, backup/restore, troubleshooting, and incident response |
+| [SECURITY.md](./SECURITY.md) | Security reporting, known implementation risks, required controls, and review checklist |
+
+**Terminology:** use *AI coding agent instructions* for AGENTS.md and *continuation handover* for the repeatable process of resuming engineering work across sessions. A handover records verified repository state, completed scope, test evidence, unresolved risks, and the next action; it is not a substitute for source inspection.
+
+---
+
 ## 1. Product overview
 
 iDesk is designed as a unified support operations workspace. It brings customer conversations, ticket lifecycle management, agent operations, service-level targets, internal knowledge, and administrative controls into one interface.
