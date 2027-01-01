@@ -104,7 +104,7 @@ function WorkspaceApp() {
   if (!isAuthenticated) {
     return (
       <>
-        <LoginPage onOpenPortal={() => openPortal('Chat')} />
+        <LoginPage onOpenPortal={() => { window.location.assign('/support'); }} />
         <PublicPortalModal
           open={portalOpen}
           onClose={() => setPortalOpen(false)}
