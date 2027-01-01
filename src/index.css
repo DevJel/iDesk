@@ -1,0 +1,318 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root {
+  --bg: #f6f6f6;
+  --surface: #ffffff;
+  --surface-2: #efefef;
+  --surface-3: #e4e4e4;
+  --ink: #0a0a0a;
+  --ink-2: #3d3d3d;
+  --ink-3: #686868;
+  --line: #e5e5e5;
+  --line-2: #cccccc;
+
+  --primary: #0a0a0a;
+  --primary-2: #262626;
+  --primary-soft: #eeeeee;
+  --primary-ink: #0a0a0a;
+  --primary-fg: #ffffff;
+
+  --green: #12805c;
+  --green-soft: #e6f5ee;
+  --amber: #b45309;
+  --amber-soft: #fef3c7;
+  --red: #b91c1c;
+  --red-solid: #dc2626;
+  --red-soft: #fee2e2;
+  --blue: #1d4ed8;
+  --blue-soft: #dbeafe;
+  --gray-soft: #f0f0f0;
+
+  --chart-1: #2563eb;
+  --chart-2: #12805c;
+  --chart-3: #d97706;
+  --chart-4: #64748b;
+  --chart-urgent: #dc2626;
+  --chart-high: #d97706;
+  --chart-normal: #2563eb;
+  --chart-low: #64748b;
+
+  --font-sans: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 12px;
+}
+
+.dark {
+  --bg: #080808;
+  --surface: #121212;
+  --surface-2: #1c1c1c;
+  --surface-3: #262626;
+  --ink: #f5f5f5;
+  --ink-2: #c2c2c2;
+  --ink-3: #8e8e8e;
+  --line: #262626;
+  --line-2: #3a3a3a;
+
+  --primary: #f5f5f5;
+  --primary-2: #dedede;
+  --primary-soft: #222222;
+  --primary-ink: #ffffff;
+  --primary-fg: #0a0a0a;
+
+  --green: #4ade9e;
+  --green-soft: #133126;
+  --amber: #f5c15c;
+  --amber-soft: #3a2b10;
+  --red: #ff8c96;
+  --red-solid: #ef4444;
+  --red-soft: #3a1720;
+  --blue: #7ab3ff;
+  --blue-soft: #16294a;
+  --gray-soft: #1f1f1f;
+
+  --chart-1: #60a5fa;
+  --chart-2: #34d399;
+  --chart-3: #fbbf24;
+  --chart-4: #94a3b8;
+  --chart-urgent: #f87171;
+  --chart-high: #fbbf24;
+  --chart-normal: #60a5fa;
+  --chart-low: #94a3b8;
+}
+
+/* Monochrome Black & White (Explicit class for parity) */
+.accent-mono {
+  --primary: #0a0a0a;
+  --primary-2: #262626;
+  --primary-soft: #eeeeee;
+  --primary-ink: #0a0a0a;
+  --primary-fg: #ffffff;
+}
+.dark.accent-mono {
+  --primary: #f5f5f5;
+  --primary-2: #dedede;
+  --primary-soft: #222222;
+  --primary-ink: #ffffff;
+  --primary-fg: #0a0a0a;
+}
+
+/* Optional Switchable Accent Themes */
+.accent-purple {
+  --primary: #6d4bd8;
+  --primary-2: #5838c4;
+  --primary-soft: #efeafd;
+  --primary-ink: #4c2fb3;
+  --primary-fg: #ffffff;
+  --green: #12805c;
+  --green-soft: #e6f5ee;
+  --amber: #a35a04;
+  --amber-soft: #fdf2dc;
+  --red: #b92b37;
+  --red-soft: #fcebec;
+  --blue: #1a5bb8;
+  --blue-soft: #e8f0fc;
+  --chart-1: #6d4bd8;
+  --chart-2: #12805c;
+  --chart-3: #1d5fc4;
+  --chart-4: #d97706;
+}
+.dark.accent-purple {
+  --primary: #8b6ff0;
+  --primary-2: #7a5ce8;
+  --primary-soft: #2a2448;
+  --primary-ink: #c9b9ff;
+  --primary-fg: #ffffff;
+  --green: #4ade9e;
+  --green-soft: #133126;
+  --amber: #f5c15c;
+  --amber-soft: #3a2b10;
+  --red: #ff8c96;
+  --red-soft: #3a1720;
+  --blue: #84b6ff;
+  --blue-soft: #16294a;
+  --chart-1: #8b6ff0;
+  --chart-2: #4ade9e;
+  --chart-3: #84b6ff;
+  --chart-4: #f5c15c;
+}
+
+.accent-blue {
+  --primary: #1d5fc4;
+  --primary-2: #174fa3;
+  --primary-soft: #e5effd;
+  --primary-ink: #174fa3;
+  --primary-fg: #ffffff;
+  --green: #12805c;
+  --green-soft: #e6f5ee;
+  --amber: #a35a04;
+  --amber-soft: #fdf2dc;
+  --red: #b92b37;
+  --red-soft: #fcebec;
+  --blue: #1a5bb8;
+  --blue-soft: #e8f0fc;
+  --chart-1: #1d5fc4;
+  --chart-2: #12805c;
+  --chart-3: #64748b;
+  --chart-4: #d97706;
+}
+.dark.accent-blue {
+  --primary: #5b93e8;
+  --primary-2: #4880d4;
+  --primary-soft: #172b4d;
+  --primary-ink: #a9c8ff;
+  --primary-fg: #0a0a0a;
+  --green: #4ade9e;
+  --green-soft: #133126;
+  --amber: #f5c15c;
+  --amber-soft: #3a2b10;
+  --red: #ff8c96;
+  --red-soft: #3a1720;
+  --blue: #84b6ff;
+  --blue-soft: #16294a;
+  --chart-1: #5b93e8;
+  --chart-2: #4ade9e;
+  --chart-3: #94a3b8;
+  --chart-4: #f5c15c;
+}
+
+.accent-teal {
+  --primary: #0d7a84;
+  --primary-2: #0a636b;
+  --primary-soft: #dff2f4;
+  --primary-ink: #0a5c64;
+  --primary-fg: #ffffff;
+  --green: #12805c;
+  --green-soft: #e6f5ee;
+  --amber: #a35a04;
+  --amber-soft: #fdf2dc;
+  --red: #b92b37;
+  --red-soft: #fcebec;
+  --blue: #1a5bb8;
+  --blue-soft: #e8f0fc;
+  --chart-1: #0d7a84;
+  --chart-2: #12805c;
+  --chart-3: #64748b;
+  --chart-4: #d97706;
+}
+.dark.accent-teal {
+  --primary: #2bb3bf;
+  --primary-2: #219aa5;
+  --primary-soft: #103238;
+  --primary-ink: #8fe0e7;
+  --primary-fg: #0a0a0a;
+  --green: #4ade9e;
+  --green-soft: #133126;
+  --amber: #f5c15c;
+  --amber-soft: #3a2b10;
+  --red: #ff8c96;
+  --red-soft: #3a1720;
+  --blue: #84b6ff;
+  --blue-soft: #16294a;
+  --chart-1: #2bb3bf;
+  --chart-2: #4ade9e;
+  --chart-3: #94a3b8;
+  --chart-4: #f5c15c;
+}
+
+.accent-slate {
+  --primary: #334155;
+  --primary-2: #1e293b;
+  --primary-soft: #f1f5f9;
+  --primary-ink: #0f172a;
+  --primary-fg: #ffffff;
+}
+.dark.accent-slate {
+  --primary: #e2e8f0;
+  --primary-2: #f8fafc;
+  --primary-soft: #1e293b;
+  --primary-ink: #ffffff;
+  --primary-fg: #0f172a;
+}
+
+/* Keep profile portraits in full natural color */
+.idesk-avatar-img {
+  filter: none;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  font-family: var(--font-sans);
+  background-color: var(--bg);
+  color: var(--ink);
+}
+
+.font-mono-num {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Subtle custom scrollbars */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--line-2);
+  border-radius: 9999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: var(--ink-3);
+}
+
+/* Reduced motion support */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+
+/* Smooth focus rings */
+button:focus-visible,
+a:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
+}
+
+/* Compact density adjustment */
+.density-compact .ticket-row {
+  padding-top: 0.45rem;
+  padding-bottom: 0.45rem;
+}
+.density-comfortable .ticket-row {
+  padding-top: 0.75rem;
+  padding-bottom: 0.75rem;
+}
+
+/* Lightweight enter transition */
+@keyframes fadeSlideIn {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+.animate-enter {
+  animation: fadeSlideIn 160ms cubic-bezier(0.16, 1, 0.3, 1);
+}

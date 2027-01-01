@@ -1,0 +1,465 @@
+import React, { useEffect, useRef, useState } from 'react';
+import { ArrowRight, CheckCircle2, Mail, MessageSquare, Send } from 'lucide-react';
+import { useWorkspace } from '../context/WorkspaceContext';
+import type { ThreadMessage, TicketChannel, TicketPriority } from '../types';
+import { CHANNEL_META, formatDateTime } from '../utils';
+import { btnPrimary, btnSecondary, ChannelIcon, fieldClass, InlineAlert, InputLabel, LoadingButton, Modal } from './ui';
+
+type PortalTab = 'Chat' | 'Email' | 'WhatsApp' | 'Messenger' | 'Instagram';
+
+const PORTAL_TABS: Array<{ id: PortalTab; label: string; hint: string }> = [
+  { id: 'Chat', label: 'Live Chat', hint: 'Instant real-time chat with support' },
+  { id: 'Email', label: 'Email', hint: 'Submit a detailed email ticket' },
+  { id: 'WhatsApp', label: 'WhatsApp', hint: 'Route a WhatsApp message into iDesk' },
+  { id: 'Messenger', label: 'Messenger', hint: 'Route a Messenger DM into iDesk' },
+  { id: 'Instagram', label: 'Instagram', hint: 'Route an Instagram DM into iDesk' },
+];
+
+export function PublicPortalModal({
+  open,
+  onClose,
+  defaultChannel = 'Chat',
+  onOpenInbox,
+}: {
+  open: boolean;
+  onClose: () => void;
+  defaultChannel?: PortalTab;
+  onOpenInbox?: (ticketId: string) => void;
+}) {
+  const { state, sendInboundMessage, notify } = useWorkspace();
+  const [channel, setChannel] = useState<PortalTab>(defaultChannel);
+  const [name, setName] = useState('');
+  const [email, setEmail] = useState('');
+  const [handle, setHandle] = useState('');
+  const [subject, setSubject] = useState('');
+  const [message, setMessage] = useState('');
+  const [priority, setPriority] = useState<TicketPriority>('Normal');
+  const [departmentId, setDepartmentId] = useState(state.departments[0]?.id || 'dep_support');
+  const [submitting, setSubmitting] = useState(false);
+  const [formError, setFormError] = useState<string | null>(null);
+
+  // Active live chat session for real-time back-and-forth
+  const [chatSession, setChatSession] = useState<{
+    ticketId: string;
+    ticketNumber: number;
+    email: string;
+    messages: ThreadMessage[];
+  } | null>(null);
+  const [followUp, setFollowUp] = useState('');
+  const [lastReceipt, setLastReceipt] = useState<{
+    ticketId: string;
+    ticketNumber: number;
+    channel: TicketChannel;
+    created: boolean;
+  } | null>(null);
+
+  const threadEndRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (open) {
+      setChannel(defaultChannel);
+    }
+  }, [open, defaultChannel]);
+
+  // Poll public chat endpoint for live agent replies
+  useEffect(() => {
+    if (!open || !chatSession) return;
+    let active = true;
+    const poll = async () => {
+      try {
+        const res = await fetch(
+          `/api/public/chat/${encodeURIComponent(chatSession.ticketId)}?email=${encodeURIComponent(chatSession.email)}`
+        );
+        if (!res.ok) return;
+        const json = (await res.json()) as { data?: { messages?: ThreadMessage[] } };
+        if (active && Array.isArray(json.data?.messages)) {
+          setChatSession((prev) =>
+            prev ? { ...prev, messages: json.data!.messages! } : prev
+          );
+        }
+      } catch {
+        // ignore transient poll errors
+      }
+    };
+    void poll();
+    const timer = window.setInterval(poll, 3500);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [open, chatSession?.ticketId, chatSession?.email]);
+
+  useEffect(() => {
+    threadEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [chatSession?.messages.length]);
+
+  const handleSubmitNew = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setFormError(null);
+    if (!name.trim() || !message.trim()) {
+      setFormError('Please enter your name and message before submitting.');
+      return;
+    }
+    if ((channel === 'Email' || channel === 'Chat') && !email.trim()) {
+      setFormError('Please enter your email address so our team can reply.');
+      return;
+    }
+    if (email.trim() && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())) {
+      setFormError('Please enter a valid email address.');
+      return;
+    }
+    setSubmitting(true);
+    const result = await sendInboundMessage({
+      channel,
+      senderName: name.trim(),
+      senderEmail: email.trim() || undefined,
+      externalSenderId:
+        channel === 'WhatsApp' || channel === 'Messenger' || channel === 'Instagram'
+          ? handle.trim() || `${channel.toLowerCase()}_${name.trim().toLowerCase().replace(/\s+/g, '')}`
+          : undefined,
+      subject: channel === 'Email' ? subject.trim() || undefined : undefined,
+      body: message.trim(),
+      priority,
+      departmentId,
+      forceNewTicket: channel === 'Email',
+    });
+    setSubmitting(false);
+    if (!result) {
+      setFormError('Could not submit your request right now. Please try again.');
+      return;
+    }
+
+    setLastReceipt({
+      ticketId: result.ticketId,
+      ticketNumber: result.ticketNumber,
+      channel,
+      created: result.created,
+    });
+
+    if (channel === 'Chat' && email.trim()) {
+      setChatSession({
+        ticketId: result.ticketId,
+        ticketNumber: result.ticketNumber,
+        email: email.trim(),
+        messages: [
+          {
+            id: 'local_first',
+            authorType: 'customer',
+            authorName: name.trim(),
+            body: message.trim(),
+            channel: 'Chat',
+            timestamp: new Date().toISOString(),
+          },
+        ],
+      });
+    }
+    notify(`Routed to Ticket #${result.ticketNumber} via ${channel}`, 'success');
+    setSubject('');
+    setMessage('');
+  };
+
+  const handleChatFollowUp = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!chatSession || !followUp.trim()) return;
+    setSubmitting(true);
+    const res = await sendInboundMessage({
+      channel: 'Chat',
+      ticketId: chatSession.ticketId,
+      senderName: name.trim() || 'Customer',
+      senderEmail: chatSession.email,
+      body: followUp.trim(),
+    });
+    setSubmitting(false);
+    if (res) {
+      setFollowUp('');
+      // Immediate refresh of public thread
+      const threadRes = await fetch(
+        `/api/public/chat/${encodeURIComponent(chatSession.ticketId)}?email=${encodeURIComponent(chatSession.email)}`
+      ).catch(() => null);
+      if (threadRes?.ok) {
+        const json = (await threadRes.json()) as { data?: { messages?: ThreadMessage[] } };
+        if (Array.isArray(json.data?.messages)) {
+          setChatSession((prev) => (prev ? { ...prev, messages: json.data!.messages! } : prev));
+        }
+      }
+    }
+  };
+
+  const activeMeta = CHANNEL_META[channel];
+
+  return (
+    <Modal
+      open={open}
+      onClose={onClose}
+      title="Public Customer Support Portal"
+      subtitle="Submit a live chat, email ticket, or message via WhatsApp, Messenger, or Instagram. Every request routes directly into the unified iDesk inbox."
+      maxWidth="max-w-2xl"
+    >
+      <div className="space-y-4">
+        {formError && (
+          <InlineAlert tone="error" message={formError} onDismiss={() => setFormError(null)} />
+        )}
+        {/* Channel Selector Tabs */}
+        <div className="flex items-center gap-1.5 overflow-x-auto rounded-lg border border-[var(--line)] bg-[var(--surface-2)] p-1">
+          {PORTAL_TABS.map((t) => {
+            const active = channel === t.id;
+            return (
+              <button
+                key={t.id}
+                type="button"
+                onClick={() => {
+                  setChannel(t.id);
+                  setLastReceipt(null);
+                }}
+                className={`inline-flex shrink-0 items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium whitespace-nowrap transition-colors ${
+                  active
+                    ? 'bg-[var(--surface)] text-[var(--ink)] shadow-sm'
+                    : 'text-[var(--ink-2)] hover:text-[var(--ink)]'
+                }`}
+              >
+                <ChannelIcon channel={t.id} colored className="h-3.5 w-3.5" />
+                {t.label}
+              </button>
+            );
+          })}
+        </div>
+
+        {/* Channel Greeting Banner */}
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--line)] bg-[var(--bg)] px-3.5 py-2.5 text-xs">
+          <div className="flex items-center gap-2 text-[var(--ink-2)]">
+            <span
+              className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md"
+              style={{ backgroundColor: activeMeta.bg }}
+            >
+              <ChannelIcon channel={channel} colored className="h-3.5 w-3.5" />
+            </span>
+            <span>
+              {channel === 'Chat' && (state.channels.chatWidgetGreeting || 'Chat live with our team.')}
+              {channel === 'Email' && `Sends directly to ${state.channels.emailSupportAddress}`}
+              {channel === 'WhatsApp' && `WhatsApp Business: ${state.channels.whatsappNumber || '+1 (415) 555-0198'}`}
+              {channel === 'Messenger' && `Facebook Page: ${state.channels.messengerPageName || 'iDesk Support'}`}
+              {channel === 'Instagram' && `Instagram Direct: ${state.channels.instagramHandle || '@idesk.support'}`}
+            </span>
+          </div>
+          {lastReceipt && onOpenInbox && (
+            <button
+              type="button"
+              onClick={() => {
+                onOpenInbox(lastReceipt.ticketId);
+                onClose();
+              }}
+              className="inline-flex items-center gap-1 font-semibold text-[var(--ink)] hover:underline"
+            >
+              View #{lastReceipt.ticketNumber} in Inbox
+              <ArrowRight className="h-3 w-3" />
+            </button>
+          )}
+        </div>
+
+        {/* Live Chat Active Thread View */}
+        {channel === 'Chat' && chatSession ? (
+          <div className="space-y-3">
+            <div className="flex items-center justify-between text-xs">
+              <span className="inline-flex items-center gap-1.5 font-semibold text-[var(--ink)]">
+                <MessageSquare className="h-3.5 w-3.5 text-[var(--chart-1)]" />
+                Active Chat Session · <span className="font-mono-num">#{chatSession.ticketNumber}</span>
+              </span>
+              <button
+                type="button"
+                onClick={() => setChatSession(null)}
+                className="text-[var(--ink-3)] hover:text-[var(--ink)] hover:underline"
+              >
+                Start new chat
+              </button>
+            </div>
+            <div className="max-h-64 space-y-2.5 overflow-y-auto rounded-xl border border-[var(--line)] bg-[var(--bg)] p-3.5">
+              {chatSession.messages.map((m) => {
+                const isCustomer = m.authorType === 'customer';
+                return (
+                  <div key={m.id} className={`flex flex-col ${isCustomer ? 'items-end' : 'items-start'}`}>
+                    <div
+                      className={`max-w-[82%] rounded-xl px-3.5 py-2 text-xs leading-relaxed ${
+                        isCustomer
+                          ? 'bg-[var(--primary)] text-[var(--primary-fg)]'
+                          : 'border border-[var(--line)] bg-[var(--surface)] text-[var(--ink)]'
+                      }`}
+                    >
+                      {m.body}
+                    </div>
+                    <span className="mt-1 px-1 text-[10px] text-[var(--ink-3)]">
+                      {m.authorName} · {formatDateTime(m.timestamp)}
+                    </span>
+                  </div>
+                );
+              })}
+              <div ref={threadEndRef} />
+            </div>
+            <form onSubmit={handleChatFollowUp} className="flex gap-2">
+              <input
+                value={followUp}
+                onChange={(e) => setFollowUp(e.target.value)}
+                placeholder="Type a follow-up message..."
+                className={fieldClass}
+              />
+              <LoadingButton type="submit" loading={submitting} loadingText="Sending…" className={btnPrimary}>
+                <Send className="h-3.5 w-3.5" />
+                Send
+              </LoadingButton>
+            </form>
+            {onOpenInbox && (
+              <div className="flex justify-end">
+                <button
+                  type="button"
+                  onClick={() => {
+                    onOpenInbox(chatSession.ticketId);
+                    onClose();
+                  }}
+                  className={btnSecondary}
+                >
+                  Open Agent Inbox View
+                  <ArrowRight className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            )}
+          </div>
+        ) : (
+          <form onSubmit={handleSubmitNew} className="space-y-3">
+            {lastReceipt && (
+              <div className="flex items-center gap-2 rounded-lg bg-[var(--green-soft)] px-3 py-2 text-xs font-medium text-[var(--green)]">
+                <CheckCircle2 className="h-4 w-4 shrink-0" />
+                <span>
+                  {lastReceipt.created ? 'Created' : 'Threaded into'} Ticket #{lastReceipt.ticketNumber} via{' '}
+                  {lastReceipt.channel}.
+                </span>
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div>
+                <InputLabel required>Your Name</InputLabel>
+                <input
+                  required
+                  value={name}
+                  onChange={(e) => setName(e.target.value)}
+                  placeholder="e.g. Jordan Reyes"
+                  className={fieldClass}
+                />
+              </div>
+              {channel === 'WhatsApp' || channel === 'Messenger' || channel === 'Instagram' ? (
+                <div>
+                  <InputLabel required>
+                    {channel === 'WhatsApp'
+                      ? 'WhatsApp Phone'
+                      : channel === 'Messenger'
+                      ? 'Messenger Handle / PSID'
+                      : 'Instagram @handle'}
+                  </InputLabel>
+                  <input
+                    required
+                    value={handle}
+                    onChange={(e) => setHandle(e.target.value)}
+                    placeholder={
+                      channel === 'WhatsApp'
+                        ? '+1 415 555 0100'
+                        : channel === 'Messenger'
+                        ? 'm.me/jordanreyes'
+                        : '@jordan.reyes'
+                    }
+                    className={fieldClass}
+                  />
+                </div>
+              ) : (
+                <div>
+                  <InputLabel required>Email Address</InputLabel>
+                  <input
+                    required
+                    type="email"
+                    value={email}
+                    onChange={(e) => setEmail(e.target.value)}
+                    placeholder="jordan@company.com"
+                    className={fieldClass}
+                  />
+                </div>
+              )}
+            </div>
+
+            {channel === 'Email' && (
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                <div className="sm:col-span-2">
+                  <InputLabel required>Subject</InputLabel>
+                  <input
+                    required
+                    value={subject}
+                    onChange={(e) => setSubject(e.target.value)}
+                    placeholder="Brief summary of your inquiry"
+                    className={fieldClass}
+                  />
+                </div>
+                <div>
+                  <InputLabel>Priority</InputLabel>
+                  <select
+                    value={priority}
+                    onChange={(e) => setPriority(e.target.value as TicketPriority)}
+                    className={fieldClass}
+                  >
+                    <option value="Low">Low</option>
+                    <option value="Normal">Normal</option>
+                    <option value="High">High</option>
+                    <option value="Urgent">Urgent</option>
+                  </select>
+                </div>
+              </div>
+            )}
+
+            {(channel === 'Chat' || channel === 'Email') && (
+              <div>
+                <InputLabel>Department</InputLabel>
+                <select
+                  value={departmentId}
+                  onChange={(e) => setDepartmentId(e.target.value)}
+                  className={fieldClass}
+                >
+                  {state.departments.map((d) => (
+                    <option key={d.id} value={d.id}>
+                      {d.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+
+            <div>
+              <InputLabel required>Message</InputLabel>
+              <textarea
+                required
+                rows={4}
+                value={message}
+                onChange={(e) => setMessage(e.target.value)}
+                placeholder={
+                  channel === 'Chat'
+                    ? 'Ask us anything — an agent will reply right here...'
+                    : `Write your ${channel} message to route straight into the unified inbox...`
+                }
+                className={fieldClass}
+              />
+            </div>
+
+            <div className="flex flex-wrap items-center justify-end gap-2 pt-2">
+              <button type="button" onClick={onClose} className={btnSecondary}>
+                Close
+              </button>
+              <LoadingButton type="submit" loading={submitting} loadingText="Sending…" className={btnPrimary}>
+                {channel === 'Email' ? <Mail className="h-3.5 w-3.5" /> : <Send className="h-3.5 w-3.5" />}
+                {channel === 'Chat'
+                  ? 'Start Live Chat'
+                  : channel === 'Email'
+                  ? 'Send Email Ticket'
+                  : `Send via ${channel}`}
+              </LoadingButton>
+            </div>
+          </form>
+        )}
+      </div>
+    </Modal>
+  );
+}
