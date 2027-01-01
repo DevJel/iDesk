@@ -539,7 +539,10 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
         if (!res.ok) return;
         const json = (await res.json()) as { data?: Ticket[] };
         if (!active || !Array.isArray(json.data)) return;
-        setState((prev) => ({ ...prev, tickets: json.data! }));
+        setState((prev) => {
+          if (JSON.stringify(prev.tickets) === JSON.stringify(json.data)) return prev;
+          return { ...prev, tickets: json.data! };
+        });
       } catch {
         // A transient polling failure must not interrupt agent work.
       }
