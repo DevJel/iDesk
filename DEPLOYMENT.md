@@ -58,9 +58,11 @@ The repository's `.env.example` is the blank template for these names. The appli
 - Do not paste secret values into chat, GitHub issues, commits, screenshots, or frontend configuration.
 - Keep separate credentials for development, staging, and production.
 
-### Important bootstrap note
+### Super Admin bootstrap behavior
 
-The exact Super Admin environment-variable bootstrap behavior must be verified against the current `server.ts` implementation before relying on it. Setting these four variables in the host does not, by itself, prove that an account has been created or that the login flow is configured. Confirm the server's first-run setup path and test a successful Super Admin login in a private staging environment. Do not publish or guess a default username/password.
+The current server calls `syncEnvSuperAdmin()` during startup. When both `SUPER_ADMIN_USERNAME` and `SUPER_ADMIN_PASSWORD` are set, it validates the username, creates or synchronizes the Super Admin agent and password credential, and persists the change. The username must be 3–48 characters using lowercase letters, digits, periods, underscores, or hyphens. Email defaults to `<username>@work.jelvan.pro` if `SUPER_ADMIN_EMAIL` is absent or invalid; the display name defaults to `Super Admin`.
+
+Set all four variables together, then restart the Node service. Use the app's actual Super Admin login flow to verify access. Changing `SUPER_ADMIN_PASSWORD` updates the stored credential at startup. Do not publish or guess a default username/password.
 
 ## Persistent storage and runtime limitations
 
