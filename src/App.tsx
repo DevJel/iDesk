@@ -38,6 +38,7 @@ function WorkspaceApp() {
   const [portalOpen, setPortalOpen] = useState(false);
   const [portalChannel, setPortalChannel] = useState<PortalTab>('Chat');
   const [defaultCustomerId, setDefaultCustomerId] = useState<string | undefined>(undefined);
+  const isPublicSupportRoute = window.location.pathname.replace(/\\/+$/, '') === '/support';
 
   useEffect(() => {
     if (!isAuthenticated || mustChangePassword) return;
@@ -84,6 +85,17 @@ function WorkspaceApp() {
     setPortalChannel(channel);
     setPortalOpen(true);
   };
+
+  if (isPublicSupportRoute) {
+    return (
+      <PublicPortalModal
+        open
+        fullPage
+        onClose={() => { window.location.assign('/'); }}
+        defaultChannel="Email"
+      />
+    );
+  }
 
   if (authChecking || isLoading) {
     return <WorkspaceSkeleton />;
