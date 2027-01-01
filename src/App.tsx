@@ -1,7 +1,9 @@
 import React, { useEffect, useState } from 'react';
 import { AppShell } from './components/AppShell';
+import { ChangePasswordModal } from './components/ChangePasswordModal';
 import { CommandPalette } from './components/CommandPalette';
 import { ErrorBoundary } from './components/ErrorBoundary';
+import { LoginPage } from './components/LoginPage';
 import { NewTicketModal } from './components/NewTicketModal';
 import { PublicPortalModal } from './components/PublicPortalModal';
 import { InlineAlert, WorkspaceSkeleton } from './components/ui';
@@ -24,6 +26,9 @@ function WorkspaceApp() {
     setActiveModule,
     setSelectedTicketId,
     isLoading,
+    authChecking,
+    isAuthenticated,
+    mustChangePassword,
     syncError,
     clearSyncError,
     retrySync,
@@ -35,6 +40,7 @@ function WorkspaceApp() {
   const [defaultCustomerId, setDefaultCustomerId] = useState<string | undefined>(undefined);
 
   useEffect(() => {
+    if (!isAuthenticated || mustChangePassword) return;
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
       const inInput =
@@ -67,7 +73,7 @@ function WorkspaceApp() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [setActiveModule]);
+  }, [isAuthenticated, mustChangePassword, setActiveModule]);
 
   const openNewTicket = (customerId?: string) => {
     setDefaultCustomerId(customerId);
@@ -79,8 +85,25 @@ function WorkspaceApp() {
     setPortalOpen(true);
   };
 
-  if (isLoading) {
+  if (authChecking || isLoading) {
     return <WorkspaceSkeleton />;
+  }
+
+  if (!isAuthenticated) {
+    return (
+      <>
+        <LoginPage onOpenPortal={() => openPortal('Chat')} />
+        <PublicPortalModal
+          open={portalOpen}
+          onClose={() => setPortalOpen(false)}
+          defaultChannel={portalChannel}
+        />
+      </>
+    );
+  }
+
+  if (mustChangePassword) {
+    return <ChangePasswordModal open forced />;
   }
 
   return (

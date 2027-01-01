@@ -339,8 +339,8 @@ export function ConfirmDialog({
   open,
   title,
   description,
-  confirmLabel = 'Confirm',
-  cancelLabel = 'Cancel',
+  confirmLabel = 'Yes',
+  cancelLabel = 'No',
   tone = 'danger',
   loading = false,
   onConfirm,
@@ -366,6 +366,15 @@ export function ConfirmDialog({
   }, [open, loading, onCancel]);
 
   if (!open) return null;
+
+  const displayConfirm = /^yes\b/i.test(confirmLabel.trim())
+    ? confirmLabel
+    : `Yes, ${confirmLabel}`;
+  const displayCancel = /^no\b/i.test(cancelLabel.trim())
+    ? cancelLabel
+    : cancelLabel.trim().toLowerCase() === 'cancel'
+    ? 'No'
+    : `No, ${cancelLabel}`;
 
   return (
     <div
@@ -402,7 +411,7 @@ export function ConfirmDialog({
             onClick={onCancel}
             className={btnSecondary}
           >
-            {cancelLabel}
+            {displayCancel}
           </button>
           <LoadingButton
             type="button"
@@ -414,7 +423,7 @@ export function ConfirmDialog({
                 : btnPrimary
             }
           >
-            {confirmLabel}
+            {displayConfirm}
           </LoadingButton>
         </div>
       </div>

@@ -1,24 +1,28 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   ArrowLeft,
   BookOpen,
   Eye,
   Lock,
   Plus,
+  RefreshCw,
   Search,
+  Sparkles,
   ThumbsDown,
   ThumbsUp,
   Trash2,
 } from 'lucide-react';
 import { useWorkspace } from '../context/WorkspaceContext';
 import type { KnowledgeArticle } from '../types';
-import { formatRelativeTime } from '../utils';
+import { formatRelativeTime, getArticleKbId, nextArticleKbId } from '../utils';
+import { KbAiOrganizerModal } from '../components/KbAiOrganizerModal';
 import {
   btnPrimary,
   btnSecondary,
   EmptyState,
   fieldClass,
   InputLabel,
+  LoadingButton,
   Modal,
 } from '../components/ui';
 
@@ -30,6 +34,8 @@ export function KnowledgeBaseView() {
     deleteArticle,
     voteArticle,
     incrementArticleViews,
+    runAiVectorize,
+    notify,
     confirm,
     can,
   } = useWorkspace();
@@ -41,9 +47,31 @@ export function KnowledgeBaseView() {
   const [mobileReaderOpen, setMobileReaderOpen] = useState(false);
   const [portalMode, setPortalMode] = useState(false);
   const [editorOpen, setEditorOpen] = useState(false);
+  const [organizerOpen, setOrganizerOpen] = useState(false);
   const [editing, setEditing] = useState<KnowledgeArticle | null>(null);
+  const [indexingAi, setIndexingAi] = useState(false);
+
+  const kbVectorCount = useMemo(
+    () => (state.vectorIndex || []).filter((v) => v.kind === 'kb').length,
+    [state.vectorIndex]
+  );
+
+  const handleReindexAi = async () => {
+    setIndexingAi(true);
+    const res = await runAiVectorize();
+    setIndexingAi(false);
+    if (res.ok) {
+      notify(
+        `Indexed ${res.kbCount ?? 0} KB articles and ${res.ticketCount ?? 0} tickets for AI search.`,
+        'success'
+      );
+    } else {
+      notify(res.error || 'Could not re-index knowledge base for AI.', 'error');
+    }
+  };
 
   const [form, setForm] = useState({
+    kbCode: '',
     title: '',
     category: 'Scheduling & Alerts',
     summary: '',
@@ -52,6 +80,27 @@ export function KnowledgeBaseView() {
     status: 'Published' as KnowledgeArticle['status'],
     visibility: 'All Users' as KnowledgeArticle['visibility'],
   });
+
+  useEffect(() => {
+    try {
+      const targetId = window.sessionStorage.getItem('idesk_open_kb_id');
+      if (targetId && state.articles.some((a) => a.id === targetId)) {
+        setSelectedId(targetId);
+        setMobileReaderOpen(true);
+        window.sessionStorage.removeItem('idesk_open_kb_id');
+      }
+    } catch {
+      // ignore storage access issues
+    }
+  }, [state.articles]);
+
+  const kbCodeMap = useMemo(() => {
+    const map = new Map<string, string>();
+    state.articles.forEach((a, idx) => {
+      map.set(a.id, getArticleKbId(a, idx));
+    });
+    return map;
+  }, [state.articles]);
 
   const categories = useMemo(
     () => Array.from(new Set(state.articles.map((a) => a.category))),
@@ -65,9 +114,10 @@ export function KnowledgeBaseView() {
       if (categoryFilter !== 'All' && a.category !== categoryFilter) return false;
       if (!portalMode && statusFilter !== 'All' && a.status !== statusFilter) return false;
       if (!q) return true;
-      return `${a.title} ${a.summary} ${a.body} ${a.tags.join(' ')}`.toLowerCase().includes(q);
+      const kbId = kbCodeMap.get(a.id) || '';
+      return `${kbId} ${a.title} ${a.summary} ${a.body} ${a.tags.join(' ')}`.toLowerCase().includes(q);
     });
-  }, [state.articles, query, categoryFilter, statusFilter, portalMode]);
+  }, [state.articles, query, categoryFilter, statusFilter, portalMode, kbCodeMap]);
 
   const activeArticle = filtered.find((a) => a.id === selectedId) || filtered[0] || null;
 
@@ -75,6 +125,7 @@ export function KnowledgeBaseView() {
     if (article) {
       setEditing(article);
       setForm({
+        kbCode: kbCodeMap.get(article.id) || getArticleKbId(article),
         title: article.title,
         category: article.category,
         summary: article.summary,
@@ -86,6 +137,7 @@ export function KnowledgeBaseView() {
     } else {
       setEditing(null);
       setForm({
+        kbCode: nextArticleKbId(state.articles),
         title: '',
         category: categories[0] || 'General',
         summary: '',
@@ -103,6 +155,7 @@ export function KnowledgeBaseView() {
     if (!form.title.trim() || !form.body.trim()) return;
     const saved = saveArticle({
       ...(editing ? { id: editing.id } : {}),
+      kbCode: form.kbCode.trim().toUpperCase() || nextArticleKbId(state.articles),
       title: form.title.trim(),
       category: form.category.trim() || 'General',
       summary: form.summary.trim() || form.body.slice(0, 110),
@@ -134,8 +187,11 @@ export function KnowledgeBaseView() {
         )}
         <div className="flex flex-wrap items-start justify-between gap-4">
           <div className="min-w-0 flex-1">
-            <div className="text-xs font-medium text-[var(--primary-ink)]">
-              {activeArticle.category}
+            <div className="flex flex-wrap items-center gap-2 text-xs font-medium text-[var(--primary-ink)]">
+              <span className="rounded bg-[var(--surface-2)] px-1.5 py-0.5 font-mono-num text-[11px] font-semibold text-[var(--ink)]">
+                {kbCodeMap.get(activeArticle.id) || getArticleKbId(activeArticle)}
+              </span>
+              <span>{activeArticle.category}</span>
             </div>
             <h3 className="mt-1 text-xl font-bold tracking-tight text-[var(--ink)] sm:text-2xl">
               {activeArticle.title}
@@ -166,7 +222,8 @@ export function KnowledgeBaseView() {
                   const ok = await confirm({
                     title: `Delete article "${activeArticle.title}"?`,
                     description: 'This Knowledge Base article will be removed permanently.',
-                    confirmLabel: 'Delete Article',
+                    confirmLabel: 'Yes, Delete',
+                    cancelLabel: 'No',
                     tone: 'danger',
                   });
                   if (!ok) return;
@@ -229,10 +286,37 @@ export function KnowledgeBaseView() {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {!portalMode && (can('manageKb') || can('manageAutomations')) && (
+            <div className="flex items-center gap-2">
+              <span className="rounded-md bg-[var(--surface-2)] px-2 py-1 text-[11px] font-medium text-[var(--ink-2)]">
+                <span className="font-mono-num">{kbVectorCount}</span> indexed
+              </span>
+              <LoadingButton
+                type="button"
+                loading={indexingAi}
+                loadingText="Indexing…"
+                onClick={handleReindexAi}
+                className={btnSecondary}
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+                Re-index for AI
+              </LoadingButton>
+            </div>
+          )}
           <button type="button" onClick={() => setPortalMode((v) => !v)} className={btnSecondary}>
             <Eye className="h-3.5 w-3.5" />
             {portalMode ? 'Exit Preview' : 'Preview'}
           </button>
+          {!portalMode && (can('manageKb') || can('manageAutomations')) && (
+            <button
+              type="button"
+              onClick={() => setOrganizerOpen(true)}
+              className={btnSecondary}
+            >
+              <Sparkles className="h-3.5 w-3.5 text-[var(--primary)]" />
+              AI Organizer
+            </button>
+          )}
           {!portalMode && can('manageKb') && (
             <button type="button" onClick={() => openEditor()} className={btnPrimary}>
               <Plus className="h-3.5 w-3.5" />
@@ -314,7 +398,7 @@ export function KnowledgeBaseView() {
               <input
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
-                placeholder="Search articles..."
+                placeholder="Search KB ID or articles..."
                 className="h-8 w-full rounded-lg border border-[var(--line)] bg-[var(--surface)] pl-8 pr-2.5 text-xs focus:border-[var(--primary)] focus:outline-none"
               />
             </div>
@@ -367,7 +451,12 @@ export function KnowledgeBaseView() {
                   }`}
                 >
                   <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--ink-3)]">
-                    <span className="truncate">{article.category}</span>
+                    <span className="flex min-w-0 items-center gap-1.5">
+                      <span className="shrink-0 rounded bg-[var(--surface-2)] px-1.5 py-0.5 font-mono-num text-[10px] font-semibold text-[var(--ink-2)]">
+                        {kbCodeMap.get(article.id) || getArticleKbId(article)}
+                      </span>
+                      <span className="truncate">{article.category}</span>
+                    </span>
                     <span className="flex shrink-0 items-center gap-1">
                       {article.visibility === 'Agents Only' && <Lock className="h-3 w-3" />}
                       {article.status}
@@ -402,14 +491,25 @@ export function KnowledgeBaseView() {
         maxWidth="max-w-2xl"
       >
         <form onSubmit={handleSave} className="space-y-3">
-          <div>
-            <InputLabel required>Title</InputLabel>
-            <input
-              required
-              value={form.title}
-              onChange={(e) => setForm({ ...form, title: e.target.value })}
-              className={fieldClass}
-            />
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-4">
+            <div>
+              <InputLabel>KB ID</InputLabel>
+              <input
+                value={form.kbCode}
+                onChange={(e) => setForm({ ...form, kbCode: e.target.value.toUpperCase() })}
+                placeholder="KB-1007"
+                className={`${fieldClass} font-mono-num`}
+              />
+            </div>
+            <div className="sm:col-span-3">
+              <InputLabel required>Title</InputLabel>
+              <input
+                required
+                value={form.title}
+                onChange={(e) => setForm({ ...form, title: e.target.value })}
+                className={fieldClass}
+              />
+            </div>
           </div>
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
             <div>
@@ -488,6 +588,15 @@ export function KnowledgeBaseView() {
           </div>
         </form>
       </Modal>
+
+      <KbAiOrganizerModal
+        open={organizerOpen}
+        onClose={() => setOrganizerOpen(false)}
+        onAdded={(firstId) => {
+          setSelectedId(firstId);
+          setMobileReaderOpen(true);
+        }}
+      />
     </div>
   );
 }

@@ -1,7 +1,8 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
+import { BookOpen, Plus, Search, X } from 'lucide-react';
 import { useWorkspace } from '../context/WorkspaceContext';
 import type { TicketChannel, TicketClassification, TicketPriority, TicketStatus } from '../types';
-import { ALL_CHANNELS } from '../utils';
+import { ALL_CHANNELS, getArticleKbId } from '../utils';
 import { btnSecondary, fieldClass, InlineAlert, InputLabel, LoadingButton, Modal } from './ui';
 
 export function NewTicketModal({
@@ -27,8 +28,34 @@ export function NewTicketModal({
   const [classification, setClassification] = useState<TicketClassification>('Question');
   const [assigneeId, setAssigneeId] = useState<string>(state.currentAgentId);
   const [tags, setTags] = useState('');
+  const [relatedArticleIds, setRelatedArticleIds] = useState<string[]>([]);
+  const [kbQuery, setKbQuery] = useState('');
   const [formError, setFormError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+
+  const kbCodeMap = useMemo(() => {
+    const map = new Map<string, string>();
+    state.articles.forEach((a, idx) => map.set(a.id, getArticleKbId(a, idx)));
+    return map;
+  }, [state.articles]);
+
+  const matchingArticles = useMemo(() => {
+    const q = kbQuery.trim().toLowerCase();
+    return state.articles
+      .filter((a) => a.status !== 'Archived')
+      .filter((a) => {
+        if (!q) return true;
+        const code = kbCodeMap.get(a.id) || '';
+        return `${code} ${a.title} ${a.category} ${a.tags.join(' ')}`.toLowerCase().includes(q);
+      })
+      .slice(0, 6);
+  }, [state.articles, kbQuery, kbCodeMap]);
+
+  const toggleKbArticle = (articleId: string) => {
+    setRelatedArticleIds((prev) =>
+      prev.includes(articleId) ? prev.filter((id) => id !== articleId) : [...prev, articleId]
+    );
+  };
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -66,12 +93,15 @@ export function NewTicketModal({
           .split(',')
           .map((t) => t.trim().toLowerCase())
           .filter(Boolean),
+        relatedArticleIds,
       });
 
       notify(`Ticket #${created.ticketNumber} created`, 'success');
       setSubject('');
       setDescription('');
       setTags('');
+      setRelatedArticleIds([]);
+      setKbQuery('');
       setCustomerName('');
       setCustomerEmail('');
       setFormError(null);
@@ -296,6 +326,96 @@ export function NewTicketModal({
             placeholder="billing, vip, outage"
             className={fieldClass}
           />
+        </div>
+
+        {/* Attach Related KB Articles */}
+        <div className="rounded-xl border border-[var(--line)] bg-[var(--bg)] p-3">
+          <div className="mb-2 flex items-center justify-between gap-2">
+            <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[var(--ink)]">
+              <BookOpen className="h-3.5 w-3.5 text-[var(--ink-3)]" />
+              Attach Related Knowledge Base Articles
+            </span>
+            <span className="font-mono-num text-[11px] text-[var(--ink-3)]">
+              {relatedArticleIds.length} attached
+            </span>
+          </div>
+
+          {relatedArticleIds.length > 0 && (
+            <div className="mb-2 flex flex-wrap gap-1.5">
+              {relatedArticleIds.map((id) => {
+                const art = state.articles.find((a) => a.id === id);
+                if (!art) return null;
+                const code = kbCodeMap.get(id) || getArticleKbId(art);
+                return (
+                  <span
+                    key={id}
+                    className="inline-flex max-w-full items-center gap-1.5 rounded-md border border-[var(--primary)]/35 bg-[var(--primary-soft)]/50 px-2 py-1 text-[11px] text-[var(--ink)]"
+                  >
+                    <span className="shrink-0 font-mono-num text-[10px] font-bold">
+                      {code}
+                    </span>
+                    <span className="max-w-[190px] truncate">{art.title}</span>
+                    <button
+                      type="button"
+                      onClick={() => toggleKbArticle(id)}
+                      aria-label={`Remove ${code}`}
+                      className="rounded p-0.5 text-[var(--ink-3)] hover:bg-[var(--surface)] hover:text-[var(--red)]"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  </span>
+                );
+              })}
+            </div>
+          )}
+
+          <div className="relative">
+            <Search className="absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--ink-3)]" />
+            <input
+              value={kbQuery}
+              onChange={(e) => setKbQuery(e.target.value)}
+              placeholder="Search KB ID (e.g. KB-1001), title, or tag to attach..."
+              className="h-8 w-full rounded-lg border border-[var(--line)] bg-[var(--surface)] pl-8 pr-2.5 text-xs focus:border-[var(--primary)] focus:outline-none"
+            />
+          </div>
+
+          {matchingArticles.length > 0 && (
+            <div className="mt-2 max-h-36 space-y-1 overflow-y-auto">
+              {matchingArticles.map((art) => {
+                const isAttached = relatedArticleIds.includes(art.id);
+                const code = kbCodeMap.get(art.id) || getArticleKbId(art);
+                return (
+                  <button
+                    key={art.id}
+                    type="button"
+                    onClick={() => toggleKbArticle(art.id)}
+                    className={`flex w-full items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-left text-xs transition-colors ${
+                      isAttached
+                        ? 'border-[var(--primary)]/40 bg-[var(--primary-soft)]/35'
+                        : 'border-[var(--line)] bg-[var(--surface)] hover:bg-[var(--surface-2)]'
+                    }`}
+                  >
+                    <div className="flex min-w-0 items-center gap-2">
+                      <span className="shrink-0 rounded bg-[var(--surface-2)] px-1.5 py-0.5 font-mono-num text-[10px] font-semibold text-[var(--ink)]">
+                        {code}
+                      </span>
+                      <span className="truncate font-medium text-[var(--ink)]">{art.title}</span>
+                    </div>
+                    <span className="inline-flex shrink-0 items-center gap-1 text-[10px] font-semibold text-[var(--primary-ink)]">
+                      {isAttached ? (
+                        'Attached'
+                      ) : (
+                        <>
+                          <Plus className="h-3 w-3" />
+                          Attach
+                        </>
+                      )}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
         </div>
 
         <div className="flex items-center justify-end gap-2 border-t border-[var(--line)] pt-4">

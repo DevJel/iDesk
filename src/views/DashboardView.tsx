@@ -14,14 +14,20 @@ import {
 import {
   AlertTriangle,
   ArrowRight,
+  Bot,
   CheckCircle2,
   Clock,
+  GitMerge,
   Inbox,
   MessageSquare,
+  Settings2,
+  Sparkles,
   Star,
+  UserCheck,
 } from 'lucide-react';
 import { useWorkspace } from '../context/WorkspaceContext';
 import {
+  AI_TIER_META,
   ALL_CHANNELS,
   CHANNEL_META,
   formatDurationMins,
@@ -98,6 +104,13 @@ export function DashboardView({
       return { agent: ag, assigned, done, mins };
     });
 
+    const aiResolved = active.filter((t) => t.aiResolved).length;
+    const aiPendingApproval = active.filter((t) => t.aiPendingApproval && !t.aiResolved).length;
+    const tier1 = active.filter((t) => t.aiTier === 'Tier 1').length;
+    const tier2 = active.filter((t) => t.aiTier === 'Tier 2').length;
+    const tier3 = active.filter((t) => t.aiTier === 'Tier 3').length;
+    const mergedCases = state.tickets.filter((t) => Boolean(t.mergedIntoId)).length;
+
     return {
       total: active.length,
       open: open.length,
@@ -112,6 +125,12 @@ export function DashboardView({
       pendingApprovals,
       urgentWatch,
       agentLoad,
+      aiResolved,
+      aiPendingApproval,
+      tier1,
+      tier2,
+      tier3,
+      mergedCases,
     };
   }, [state.tickets, state.agents]);
 
@@ -217,6 +236,112 @@ export function DashboardView({
             {formatDurationMins(metrics.totalLoggedMins)}
           </div>
           <div className="mt-1 text-[11px] text-[var(--ink-3)]">Tracked across active tickets</div>
+        </div>
+      </div>
+
+      {/* AI Resolution & Tier Summary */}
+      <div className="rounded-xl border border-[var(--line)] bg-[var(--surface)] p-4 sm:p-5">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5">
+            <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-[var(--surface-2)] text-[var(--ink)]">
+              <Bot className="h-4 w-4" />
+            </div>
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="text-sm font-semibold text-[var(--ink)]">
+                  AI Resolution & Tier Summary
+                </h3>
+                <span
+                  className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-semibold"
+                  style={
+                    state.aiSettings?.enabled && state.aiSettings?.mode === 'ai_powered'
+                      ? { backgroundColor: 'rgba(5,150,105,0.14)', color: '#059669' }
+                      : { backgroundColor: 'rgba(100,116,139,0.14)', color: '#64748b' }
+                  }
+                >
+                  <Sparkles className="h-2.5 w-2.5" />
+                  {state.aiSettings?.enabled && state.aiSettings?.mode === 'ai_powered'
+                    ? 'AI-Powered'
+                    : 'Manual Mode'}
+                </span>
+              </div>
+              <p className="text-xs text-[var(--ink-3)]">
+                Live KB-grounded triage, Tier 1 auto-resolution, human approval queue, and vector auto-merge.
+              </p>
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setActiveModule('tickets')}
+              className={btnSecondary}
+            >
+              Review Queue
+              <ArrowRight className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveModule('settings')}
+              className={btnSecondary}
+            >
+              <Settings2 className="h-3.5 w-3.5" />
+              AI Settings
+            </button>
+          </div>
+        </div>
+
+        <div className="mt-4 grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-6">
+          <div className="rounded-lg border border-[var(--line)] bg-[var(--bg)] px-3 py-2.5">
+            <div className="flex items-center gap-1.5 text-[11px] font-medium text-[var(--ink-3)]">
+              <CheckCircle2 className="h-3.5 w-3.5" style={{ color: '#059669' }} />
+              AI Resolved
+            </div>
+            <div className="mt-1 font-mono-num text-lg font-bold text-[var(--ink)]">
+              {metrics.aiResolved}
+            </div>
+          </div>
+          <div className="rounded-lg border border-[var(--line)] bg-[var(--bg)] px-3 py-2.5">
+            <div className="flex items-center gap-1.5 text-[11px] font-medium text-[var(--ink-3)]">
+              <UserCheck className="h-3.5 w-3.5" style={{ color: '#d97706' }} />
+              Approval Needed
+            </div>
+            <div className="mt-1 font-mono-num text-lg font-bold text-[var(--ink)]">
+              {metrics.aiPendingApproval}
+            </div>
+          </div>
+          <div className="rounded-lg border border-[var(--line)] bg-[var(--bg)] px-3 py-2.5">
+            <div className="text-[11px] font-medium" style={{ color: AI_TIER_META['Tier 1'].color }}>
+              {AI_TIER_META['Tier 1'].label}
+            </div>
+            <div className="mt-1 font-mono-num text-lg font-bold text-[var(--ink)]">
+              {metrics.tier1}
+            </div>
+          </div>
+          <div className="rounded-lg border border-[var(--line)] bg-[var(--bg)] px-3 py-2.5">
+            <div className="text-[11px] font-medium" style={{ color: AI_TIER_META['Tier 2'].color }}>
+              {AI_TIER_META['Tier 2'].label}
+            </div>
+            <div className="mt-1 font-mono-num text-lg font-bold text-[var(--ink)]">
+              {metrics.tier2}
+            </div>
+          </div>
+          <div className="rounded-lg border border-[var(--line)] bg-[var(--bg)] px-3 py-2.5">
+            <div className="text-[11px] font-medium" style={{ color: AI_TIER_META['Tier 3'].color }}>
+              {AI_TIER_META['Tier 3'].label}
+            </div>
+            <div className="mt-1 font-mono-num text-lg font-bold text-[var(--ink)]">
+              {metrics.tier3}
+            </div>
+          </div>
+          <div className="rounded-lg border border-[var(--line)] bg-[var(--bg)] px-3 py-2.5">
+            <div className="flex items-center gap-1.5 text-[11px] font-medium text-[var(--ink-3)]">
+              <GitMerge className="h-3.5 w-3.5 text-[var(--ink-2)]" />
+              Merged Cases
+            </div>
+            <div className="mt-1 font-mono-num text-lg font-bold text-[var(--ink)]">
+              {metrics.mergedCases}
+            </div>
+          </div>
         </div>
       </div>
 

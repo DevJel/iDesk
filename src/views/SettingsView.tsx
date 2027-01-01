@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  Bot,
   Check,
   Clock,
   Code2,
@@ -38,6 +39,7 @@ import {
   SecurityPoliciesPanel,
   WorkforcePanel,
 } from '../components/AdminGovernancePanels';
+import { AiSettingsPanel } from '../components/AiAssistantPanel';
 import { useWorkspace } from '../context/WorkspaceContext';
 import type {
   AccentTheme,
@@ -72,6 +74,7 @@ type SetupTab =
   | 'rbac'
   | 'workforce'
   | 'security'
+  | 'ai'
   | 'sla'
   | 'automations'
   | 'macros'
@@ -134,6 +137,7 @@ export function SettingsView({
     confirm,
     currentAgent,
     can,
+    getAuthHeaders,
   } = useWorkspace();
 
   const [tab, setTab] = useState<SetupTab>('general');
@@ -212,7 +216,7 @@ export function SettingsView({
     setIntegrationsLoading(true);
     setIntegrationsError(null);
     try {
-      const res = await fetch('/api/integrations/status');
+      const res = await fetch('/api/integrations/status', { headers: getAuthHeaders(false) });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const json = (await res.json()) as { data?: IntegrationsStatusPayload };
       if (json.data) {
@@ -303,7 +307,7 @@ export function SettingsView({
     setLogsLoading(true);
     setLogsError(null);
     try {
-      const res = await fetch('/api/activity-log');
+      const res = await fetch('/api/activity-log', { headers: getAuthHeaders(false) });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const json = (await res.json()) as { data?: ApiLogEntry[] };
       if (Array.isArray(json.data)) setApiLogs(json.data);
@@ -317,7 +321,7 @@ export function SettingsView({
   const runApiPreview = async (method: 'GET' | 'POST', endpoint: string) => {
     setRunningEndpoint(endpoint);
     try {
-      const res = await fetch(endpoint, { method });
+      const res = await fetch(endpoint, { method, headers: getAuthHeaders(false) });
       const text = await res.text();
       let pretty = text;
       try {
@@ -355,6 +359,7 @@ export function SettingsView({
     { id: 'rbac', label: 'RBAC & Permissions', icon: Shield, requiresPerm: 'manageRbac' },
     { id: 'workforce', label: 'Workforce & Shifts', icon: UsersRound, requiresPerm: 'manageWorkforce' },
     { id: 'security', label: 'Security & Policies', icon: ShieldCheck, requiresPerm: 'manageSecurity' },
+    { id: 'ai', label: 'AI Automation', icon: Bot, requiresPerm: 'manageAutomations' },
     { id: 'sla', label: 'SLA Policies', icon: Clock, requiresPerm: 'manageSla' },
     { id: 'automations', label: 'Workflow Rules', icon: Zap, requiresPerm: 'manageAutomations' },
     { id: 'macros', label: 'Macros', icon: Mail, requiresPerm: 'manageAutomations' },
@@ -364,7 +369,7 @@ export function SettingsView({
     { id: 'api', label: 'API & Webhooks', icon: Code2, requiresPerm: 'manageApiWebhooks' },
   ];
 
-  const isWideTab = tab === 'agents' || tab === 'rbac' || tab === 'workforce' || tab === 'security';
+  const isWideTab = tab === 'agents' || tab === 'rbac' || tab === 'workforce' || tab === 'security' || tab === 'ai';
 
   return (
     <div className="flex h-full min-h-0 flex-col md:flex-row">
@@ -408,6 +413,7 @@ export function SettingsView({
           {tab === 'rbac' && <RbacMatrixPanel onOpenSecurity={() => setTab('security')} />}
           {tab === 'workforce' && <WorkforcePanel onOpenSecurity={() => setTab('security')} />}
           {tab === 'security' && <SecurityPoliciesPanel />}
+          {tab === 'ai' && <AiSettingsPanel />}
           {tab === 'general' && (
             <>
               <div>
@@ -527,14 +533,35 @@ export function SettingsView({
                         <div className="text-xs text-[var(--ink-3)]">Download or restore the full workspace stored on disk as JSON.</div>
                       </div>
                       <div className="flex flex-wrap items-center gap-2">
-                        <a
-                          href="/api/workspace/export"
-                          download="idesk-backup.json"
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            try {
+                              const res = await fetch('/api/workspace/export', { headers: getAuthHeaders(false) });
+                              if (!res.ok) {
+                                const j = (await res.json().catch(() => ({}))) as { error?: string };
+                                notify(j.error || `Export failed (HTTP ${res.status})`, 'error');
+                                return;
+                              }
+                              const blob = await res.blob();
+                              const url = URL.createObjectURL(blob);
+                              const a = document.createElement('a');
+                              a.href = url;
+                              a.download = 'idesk-backup.json';
+                              document.body.appendChild(a);
+                              a.click();
+                              a.remove();
+                              URL.revokeObjectURL(url);
+                              notify('Workspace backup exported', 'success');
+                            } catch {
+                              notify('Network error exporting backup', 'error');
+                            }
+                          }}
                           className={btnSecondary}
                         >
                           <Download className="h-3.5 w-3.5" />
                           Export JSON
-                        </a>
+                        </button>
                         <LoadingButton
                           type="button"
                           loading={importing}
@@ -577,33 +604,35 @@ export function SettingsView({
                     </div>
                   </div>
 
-                  <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--line-2)] bg-[var(--surface-2)]/60 p-4">
-                    <div>
-                      <div className="text-sm font-semibold text-[var(--ink)]">Reset Demo Workspace</div>
-                      <div className="text-xs text-[var(--ink-2)]">Restore original sample tickets, contacts, and settings.</div>
+                  {currentAgent.role === 'Super Admin' && (
+                    <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--line-2)] bg-[var(--surface-2)]/60 p-4">
+                      <div>
+                        <div className="text-sm font-semibold text-[var(--ink)]">Clear Workspace Data</div>
+                        <div className="text-xs text-[var(--ink-2)]">Remove all tickets, contacts, and articles while keeping Super Admin and Admin accounts.</div>
+                      </div>
+                      <LoadingButton
+                        type="button"
+                        loading={resetting}
+                        loadingText="Clearing…"
+                        onClick={async () => {
+                          const ok = await confirm({
+                            title: 'Clear all workspace records?',
+                            description: 'All tickets, customers, articles, and logs will be permanently deleted. Existing Super Admin and Admin logins remain intact.',
+                            confirmLabel: 'Clear Workspace',
+                            tone: 'danger',
+                          });
+                          if (!ok) return;
+                          setResetting(true);
+                          await resetDemoData();
+                          setResetting(false);
+                        }}
+                        className={btnSecondary}
+                      >
+                        <RotateCcw className="h-3.5 w-3.5" />
+                        Clear Data
+                      </LoadingButton>
                     </div>
-                    <LoadingButton
-                      type="button"
-                      loading={resetting}
-                      loadingText="Resetting…"
-                      onClick={async () => {
-                        const ok = await confirm({
-                          title: 'Reset workspace to demo data?',
-                          description: 'All custom tickets, contacts, notes, and settings will be replaced with the original sample workspace.',
-                          confirmLabel: 'Reset Workspace',
-                          tone: 'danger',
-                        });
-                        if (!ok) return;
-                        setResetting(true);
-                        await resetDemoData();
-                        setResetting(false);
-                      }}
-                      className={btnSecondary}
-                    >
-                      <RotateCcw className="h-3.5 w-3.5" />
-                      Reset Data
-                    </LoadingButton>
-                  </div>
+                  )}
                 </>
               ) : (
                 <AccessLockedCard
@@ -2135,7 +2164,7 @@ export function SettingsView({
                 <option value="Agent">Agent</option>
                 <option value="Senior Agent">Senior Agent</option>
                 <option value="Support Lead">Support Lead</option>
-                <option value="Admin">Admin</option>
+                {currentAgent.role === 'Super Admin' && <option value="Admin">Admin</option>}
               </select>
             </div>
             <div>

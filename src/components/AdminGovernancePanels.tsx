@@ -100,7 +100,7 @@ export function AccessLockedCard({
 
 export function AdminLockBanner({ onOpenSecurity }: { onOpenSecurity?: () => void }) {
   const { adminAuthStatus, currentAgent } = useWorkspace();
-  if (currentAgent.role !== 'Admin') return null;
+  if (currentAgent.role !== 'Admin' && currentAgent.role !== 'Super Admin') return null;
   if (!adminAuthStatus.lockActive || adminAuthStatus.sessionValid) return null;
 
   return (
@@ -135,10 +135,17 @@ export function AgentsAccessPanel({ onOpenSecurity }: { onOpenSecurity: () => vo
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
 
+  const isCallerSuperAdmin = currentAgent.role === 'Super Admin';
+  const assignableRoles: UserRole[] = isCallerSuperAdmin
+    ? ['Admin', 'Support Lead', 'Senior Agent', 'Agent', 'Viewer']
+    : ['Support Lead', 'Senior Agent', 'Agent', 'Viewer'];
+
   const [form, setForm] = useState({
     name: '',
+    username: '',
     email: '',
     role: 'Agent' as UserRole,
+    password: '',
     departmentIds: [] as string[],
     teamId: '',
     hourlyRate: 85,
@@ -147,6 +154,17 @@ export function AgentsAccessPanel({ onOpenSecurity }: { onOpenSecurity: () => vo
     shiftLabel: 'Day (09:00–17:00)',
     active: true,
   });
+
+  const generateTempPassword = () => {
+    const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$';
+    const arr = new Uint32Array(14);
+    crypto.getRandomValues(arr);
+    let out = '';
+    for (let i = 0; i < arr.length; i++) out += chars[arr[i] % chars.length];
+    if (!/\d/.test(out)) out += '7';
+    if (!/[A-Za-z]/.test(out)) out += 'A';
+    return out;
+  };
 
   const openTicketCounts = useMemo(() => {
     const counts: Record<string, number> = {};
@@ -171,8 +189,10 @@ export function AgentsAccessPanel({ onOpenSecurity }: { onOpenSecurity: () => vo
     setFormError(null);
     setForm({
       name: '',
+      username: '',
       email: '',
       role: 'Agent',
+      password: '',
       departmentIds: state.departments.slice(0, 1).map((d) => d.id),
       teamId: state.teams[0]?.id || '',
       hourlyRate: 85,
@@ -189,8 +209,10 @@ export function AgentsAccessPanel({ onOpenSecurity }: { onOpenSecurity: () => vo
     setFormError(null);
     setForm({
       name: ag.name,
+      username: ag.username || '',
       email: ag.email,
       role: ag.role,
+      password: '',
       departmentIds: ag.departmentIds || [],
       teamId: ag.teamId || '',
       hourlyRate: ag.hourlyRate ?? 85,
@@ -205,14 +227,28 @@ export function AgentsAccessPanel({ onOpenSecurity }: { onOpenSecurity: () => vo
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setFormError(null);
+    const normalizedUsername = form.username.trim().toLowerCase();
+    if (!/^[a-z0-9._-]{3,48}$/.test(normalizedUsername)) {
+      setFormError('Username must be 3–48 characters using lowercase letters, numbers, dots, underscores, or hyphens.');
+      return;
+    }
     const skills = form.skillsText
       .split(',')
       .map((s) => s.trim())
       .filter(Boolean);
+    if (!editing && form.password.length < 8) {
+      setFormError('Set an initial password of at least 8 characters (letters and numbers).');
+      return;
+    }
+    if (editing && form.password.length > 0 && form.password.length < 8) {
+      setFormError('Reset password must be at least 8 characters.');
+      return;
+    }
     setSaving(true);
     if (editing) {
       const res = await updateAgentAccount(editing.id, {
         name: form.name.trim(),
+        username: normalizedUsername,
         email: form.email.trim(),
         role: form.role,
         departmentIds: form.departmentIds,
@@ -222,17 +258,20 @@ export function AgentsAccessPanel({ onOpenSecurity }: { onOpenSecurity: () => vo
         skills,
         shiftLabel: form.shiftLabel.trim(),
         active: form.active,
+        ...(form.password.length > 0 ? { newPassword: form.password } : {}),
       });
       setSaving(false);
       if (!res.ok) {
-        setFormError(res.error || 'Could not update agent.');
+        setFormError(res.error || 'Could not update account.');
         return;
       }
     } else {
       const res = await createAgentAccount({
         name: form.name.trim(),
+        username: normalizedUsername,
         email: form.email.trim(),
         role: form.role,
+        initialPassword: form.password,
         departmentIds: form.departmentIds,
         teamId: form.teamId || undefined,
         hourlyRate: Number(form.hourlyRate) || 85,
@@ -243,7 +282,7 @@ export function AgentsAccessPanel({ onOpenSecurity }: { onOpenSecurity: () => vo
       });
       setSaving(false);
       if (!res.ok) {
-        setFormError(res.error || 'Could not create agent.');
+        setFormError(res.error || 'Could not create account.');
         return;
       }
     }
@@ -252,7 +291,9 @@ export function AgentsAccessPanel({ onOpenSecurity }: { onOpenSecurity: () => vo
 
   const filteredAgents = state.agents.filter((a) => roleFilter === 'ALL' || a.role === roleFilter);
   const activeCount = state.agents.filter((a) => a.active !== false).length;
-  const adminCount = state.agents.filter((a) => a.role === 'Admin' && a.active !== false).length;
+  const adminCount = state.agents.filter(
+    (a) => (a.role === 'Super Admin' || a.role === 'Admin') && a.active !== false
+  ).length;
   const suspendedCount = state.agents.filter((a) => a.active === false).length;
 
   return (
@@ -261,12 +302,14 @@ export function AgentsAccessPanel({ onOpenSecurity }: { onOpenSecurity: () => vo
         <div>
           <h2 className="text-lg font-bold text-[var(--ink)]">Agents & Access Provisioning</h2>
           <p className="text-xs text-[var(--ink-3)]">
-            Admin-only control center to create agent seats, assign roles, departments, capacity, and suspend access.
+            {isCallerSuperAdmin
+              ? 'Super Admin view: provision Admin credentials and manage all staff profiles, roles, and access.'
+              : 'Admin view: create and manage agent profiles, roles, departments, and capacity. Admin credentials can only be created by the Super Admin.'}
           </p>
         </div>
         <button type="button" onClick={openCreate} className={btnPrimary}>
           <UserPlus className="h-3.5 w-3.5" />
-          Provision Agent
+          {isCallerSuperAdmin ? 'Provision Account' : 'Provision Agent'}
         </button>
       </div>
 
@@ -327,6 +370,15 @@ export function AgentsAccessPanel({ onOpenSecurity }: { onOpenSecurity: () => vo
                 .filter(Boolean)
                 .join(', ');
               const isSelf = ag.id === currentAgent.id;
+              const isRowSuperAdmin = ag.role === 'Super Admin';
+              const isRowAdmin = ag.role === 'Admin';
+              const canEditRow = isRowSuperAdmin
+                ? false
+                : isRowAdmin
+                  ? isCallerSuperAdmin || isSelf
+                  : true;
+              const canSuspendRow = !isRowSuperAdmin && !isSelf && (!isRowAdmin || isCallerSuperAdmin);
+              const canDeleteRow = !isRowSuperAdmin && !isSelf && (!isRowAdmin || isCallerSuperAdmin);
 
               return (
                 <tr key={ag.id} className={isSuspended ? 'opacity-65' : ''}>
@@ -342,7 +394,10 @@ export function AgentsAccessPanel({ onOpenSecurity }: { onOpenSecurity: () => vo
                             </span>
                           )}
                         </div>
-                        <div className="truncate text-[11px] text-[var(--ink-3)]">{ag.email}</div>
+                        <div className="truncate text-[11px] text-[var(--ink-3)]">
+                          {ag.username ? `@${ag.username} · ` : ''}
+                          {ag.email}
+                        </div>
                       </div>
                     </div>
                   </td>
@@ -389,57 +444,73 @@ export function AgentsAccessPanel({ onOpenSecurity }: { onOpenSecurity: () => vo
                   </td>
                   <td className="px-4 py-3 text-right">
                     <div className="inline-flex items-center gap-1">
-                      <button
-                        type="button"
-                        onClick={() => openEdit(ag)}
-                        className="rounded-md p-1.5 text-[var(--ink-2)] hover:bg-[var(--surface-2)] hover:text-[var(--ink)]"
-                        title="Edit agent"
-                        aria-label={`Edit ${ag.name}`}
-                      >
-                        <Edit3 className="h-3.5 w-3.5" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={async () => {
-                          const action = isSuspended ? 'Reactivate' : 'Suspend';
-                          const ok = await confirm({
-                            title: `${action} ${ag.name}?`,
-                            description: isSuspended
-                              ? `${ag.name} will regain workspace sign-in access with their ${ag.role} role.`
-                              : `${ag.name} will immediately lose access until reactivated by an Admin.`,
-                            confirmLabel: `${action} Agent`,
-                            tone: isSuspended ? 'primary' : 'danger',
-                          });
-                          if (!ok) return;
-                          const res = await updateAgentAccount(ag.id, { active: isSuspended });
-                          if (!res.ok) notify(res.error || 'Could not update status', 'error');
-                        }}
-                        className="rounded-md p-1.5 text-[var(--ink-2)] hover:bg-[var(--surface-2)] hover:text-[var(--ink)]"
-                        title={isSuspended ? 'Reactivate agent' : 'Suspend agent'}
-                        aria-label={`${isSuspended ? 'Reactivate' : 'Suspend'} ${ag.name}`}
-                      >
-                        {isSuspended ? <UserCheck className="h-3.5 w-3.5 text-[var(--green)]" /> : <UserX className="h-3.5 w-3.5" />}
-                      </button>
-                      {!isSelf && (
+                      {canEditRow && (
+                        <button
+                          type="button"
+                          onClick={() => openEdit(ag)}
+                          className="rounded-md p-1.5 text-[var(--ink-2)] hover:bg-[var(--surface-2)] hover:text-[var(--ink)]"
+                          title="Edit account"
+                          aria-label={`Edit ${ag.name}`}
+                        >
+                          <Edit3 className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+                      {canSuspendRow && (
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            const action = isSuspended ? 'Reactivate' : 'Suspend';
+                            const ok = await confirm({
+                              title: `${action} ${ag.name}?`,
+                              description: isSuspended
+                                ? `${ag.name} will regain workspace sign-in access with their ${ag.role} role.`
+                                : `${ag.name} will immediately lose access until reactivated.`,
+                              confirmLabel: `${action} Account`,
+                              tone: isSuspended ? 'primary' : 'danger',
+                            });
+                            if (!ok) return;
+                            const res = await updateAgentAccount(ag.id, { active: isSuspended });
+                            if (!res.ok) notify(res.error || 'Could not update status', 'error');
+                          }}
+                          className="rounded-md p-1.5 text-[var(--ink-2)] hover:bg-[var(--surface-2)] hover:text-[var(--ink)]"
+                          title={isSuspended ? 'Reactivate account' : 'Suspend account'}
+                          aria-label={`${isSuspended ? 'Reactivate' : 'Suspend'} ${ag.name}`}
+                        >
+                          {isSuspended ? <UserCheck className="h-3.5 w-3.5 text-[var(--green)]" /> : <UserX className="h-3.5 w-3.5" />}
+                        </button>
+                      )}
+                      {canDeleteRow && (
                         <button
                           type="button"
                           onClick={async () => {
                             const ok = await confirm({
                               title: `Remove ${ag.name}'s access permanently?`,
-                              description: `This revokes ${ag.email} from iDesk. Historical ticket replies will remain intact.`,
-                              confirmLabel: 'Delete Agent',
+                              description: `This revokes ${ag.username ? `@${ag.username}` : ag.email} from iDesk. Historical ticket replies will remain intact.`,
+                              confirmLabel: 'Delete Account',
                               tone: 'danger',
                             });
                             if (!ok) return;
                             const res = await deleteAgentAccount(ag.id);
-                            if (!res.ok) notify(res.error || 'Could not delete agent', 'error');
+                            if (!res.ok) notify(res.error || 'Could not delete account', 'error');
                           }}
                           className="rounded-md p-1.5 text-[var(--ink-3)] hover:bg-[var(--red-soft)] hover:text-[var(--red)]"
-                          title="Delete agent"
+                          title="Delete account"
                           aria-label={`Delete ${ag.name}`}
                         >
                           <Trash2 className="h-3.5 w-3.5" />
                         </button>
+                      )}
+                      {isRowSuperAdmin && (
+                        <span className="inline-flex items-center gap-1 rounded px-2 py-1 text-[10px] font-medium text-[var(--ink-3)]">
+                          <Lock className="h-3 w-3" />
+                          Protected
+                        </span>
+                      )}
+                      {!isRowSuperAdmin && isRowAdmin && !isCallerSuperAdmin && !isSelf && (
+                        <span className="inline-flex items-center gap-1 rounded px-2 py-1 text-[10px] font-medium text-[var(--ink-3)]">
+                          <Lock className="h-3 w-3" />
+                          Super Admin
+                        </span>
                       )}
                     </div>
                   </td>
@@ -453,8 +524,12 @@ export function AgentsAccessPanel({ onOpenSecurity }: { onOpenSecurity: () => vo
       <Modal
         open={modalOpen}
         onClose={() => setModalOpen(false)}
-        title={editing ? `Edit Agent · ${editing.name}` : 'Provision New Agent Access'}
-        subtitle="Only Admins can create agent seats, assign roles, and adjust workforce capacity."
+        title={editing ? `Edit Account · ${editing.name}` : isCallerSuperAdmin ? 'Provision New Account' : 'Provision New Agent Access'}
+        subtitle={
+          isCallerSuperAdmin
+            ? 'Super Admin can create Admin credentials and staff agent profiles.'
+            : 'Admins can create and manage agent profiles. Admin credentials can only be created by the Super Admin.'
+        }
         maxWidth="max-w-lg"
       >
         <form onSubmit={handleSubmit} className="space-y-3.5">
@@ -471,16 +546,59 @@ export function AgentsAccessPanel({ onOpenSecurity }: { onOpenSecurity: () => vo
               />
             </div>
             <div>
-              <InputLabel required>Work Email</InputLabel>
+              <InputLabel required>Username (Sign-in ID)</InputLabel>
               <input
                 required
-                type="email"
-                value={form.email}
-                onChange={(e) => setForm({ ...form, email: e.target.value })}
-                placeholder="jordan@idesk.app"
+                autoCapitalize="none"
+                autoCorrect="off"
+                spellCheck={false}
+                value={form.username}
+                onChange={(e) => setForm({ ...form, username: e.target.value.toLowerCase().replace(/\s+/g, '') })}
+                placeholder="e.g. jrivera"
                 className={fieldClass}
               />
             </div>
+          </div>
+
+          <div>
+            <InputLabel required>Work Email</InputLabel>
+            <input
+              required
+              type="email"
+              value={form.email}
+              onChange={(e) => setForm({ ...form, email: e.target.value })}
+              placeholder="jordan@company.com"
+              className={fieldClass}
+            />
+          </div>
+
+          <div>
+            <div className="mb-1 flex items-center justify-between gap-2">
+              <InputLabel required={!editing}>
+                {editing ? 'Reset Temporary Password (optional)' : 'Initial Temporary Password'}
+              </InputLabel>
+              <button
+                type="button"
+                onClick={() => setForm({ ...form, password: generateTempPassword() })}
+                className="text-[11px] font-medium text-[var(--ink-2)] hover:underline"
+              >
+                Generate strong password
+              </button>
+            </div>
+            <input
+              required={!editing}
+              type="text"
+              autoComplete="new-password"
+              value={form.password}
+              onChange={(e) => setForm({ ...form, password: e.target.value })}
+              placeholder={editing ? 'Leave blank to keep existing password' : 'Min 8 chars, letter + number'}
+              className={fieldClass}
+            />
+            <p className="mt-1 text-[10px] text-[var(--ink-3)]">
+              {editing
+                ? 'Setting a new password immediately signs the user out and requires a password change on next sign-in.'
+                : 'Share securely with the agent. They will be required to choose their own password at first sign-in.'}
+            </p>
           </div>
 
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -488,16 +606,24 @@ export function AgentsAccessPanel({ onOpenSecurity }: { onOpenSecurity: () => vo
               <InputLabel required>RBAC Role</InputLabel>
               <select
                 value={form.role}
+                disabled={Boolean(editing && editing.role === 'Admin' && !isCallerSuperAdmin)}
                 onChange={(e) => setForm({ ...form, role: e.target.value as UserRole })}
                 className={fieldClass}
               >
-                {ALL_ROLES.map((r) => (
-                  <option key={r} value={r}>
-                    {r}
-                  </option>
-                ))}
+                {editing && editing.role === 'Admin' && !isCallerSuperAdmin ? (
+                  <option value="Admin">Admin</option>
+                ) : (
+                  assignableRoles.map((r) => (
+                    <option key={r} value={r}>
+                      {r}
+                    </option>
+                  ))
+                )}
               </select>
-              <p className="mt-1 text-[10px] text-[var(--ink-3)]">{ROLE_META[form.role].summary}</p>
+              <p className="mt-1 text-[10px] text-[var(--ink-3)]">
+                {ROLE_META[form.role].summary}
+                {!isCallerSuperAdmin && ' Admin accounts can only be created by the Super Admin.'}
+              </p>
             </div>
             <div>
               <InputLabel>Workforce Team</InputLabel>
@@ -660,6 +786,7 @@ export function RbacMatrixPanel({ onOpenSecurity }: { onOpenSecurity: () => void
   }
 
   const togglePerm = (role: UserRole, key: PermissionKey) => {
+    if (role === 'Super Admin') return;
     if (role === 'Admin' && LOCKED_ADMIN_PERMS.includes(key)) return;
     setDraft((prev) => ({
       ...prev,
@@ -681,7 +808,7 @@ export function RbacMatrixPanel({ onOpenSecurity }: { onOpenSecurity: () => void
   const handleReset = async () => {
     const ok = await confirm({
       title: 'Reset RBAC matrix to defaults?',
-      description: 'All 5 roles will revert to their recommended access levels. Click Save Changes afterwards to persist.',
+      description: 'All roles will revert to their recommended access levels. Click Save Changes afterwards to persist.',
       confirmLabel: 'Reset Matrix',
       tone: 'danger',
     });
@@ -720,9 +847,9 @@ export function RbacMatrixPanel({ onOpenSecurity }: { onOpenSecurity: () => void
 
       <AdminLockBanner onOpenSecurity={onOpenSecurity} />
 
-      <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-5">
+      <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-6">
         {ALL_ROLES.map((r) => {
-          const allowed = Object.values(draft[r] || {}).filter(Boolean).length;
+          const allowed = r === 'Super Admin' ? PERMISSION_DEFS.length : Object.values(draft[r] || {}).filter(Boolean).length;
           return (
             <div key={r} className="rounded-xl border border-[var(--line)] bg-[var(--surface)] p-3">
               <RoleBadge role={r} />
@@ -751,7 +878,7 @@ export function RbacMatrixPanel({ onOpenSecurity }: { onOpenSecurity: () => void
             {groups.map((grp) => (
               <React.Fragment key={grp.name}>
                 <tr className="border-t border-[var(--line)] bg-[var(--bg)]">
-                  <td colSpan={6} className="px-4 py-2 text-[11px] font-bold uppercase tracking-wider text-[var(--ink-3)]">
+                  <td colSpan={ALL_ROLES.length + 1} className="px-4 py-2 text-[11px] font-bold uppercase tracking-wider text-[var(--ink-3)]">
                     {grp.name}
                   </td>
                 </tr>
@@ -762,7 +889,9 @@ export function RbacMatrixPanel({ onOpenSecurity }: { onOpenSecurity: () => void
                       <div className="text-[11px] text-[var(--ink-3)]">{def.description}</div>
                     </td>
                     {ALL_ROLES.map((role) => {
-                      const locked = role === 'Admin' && LOCKED_ADMIN_PERMS.includes(def.key);
+                      const locked =
+                        role === 'Super Admin' ||
+                        (role === 'Admin' && LOCKED_ADMIN_PERMS.includes(def.key));
                       const checked = locked ? true : Boolean(draft[role]?.[def.key]);
                       return (
                         <td key={role} className="px-2 py-2.5 text-center">
@@ -770,7 +899,13 @@ export function RbacMatrixPanel({ onOpenSecurity }: { onOpenSecurity: () => void
                             className={`inline-flex items-center justify-center rounded-md p-1.5 ${
                               locked ? 'cursor-not-allowed opacity-70' : 'cursor-pointer hover:bg-[var(--surface-2)]'
                             }`}
-                            title={locked ? 'Locked for Admin safety' : `${role}: ${def.label}`}
+                            title={
+                              role === 'Super Admin'
+                                ? 'Locked: Super Admin always holds full permissions'
+                                : locked
+                                  ? 'Locked for Admin safety'
+                                  : `${role}: ${def.label}`
+                            }
                           >
                             <input
                               type="checkbox"
@@ -1498,6 +1633,7 @@ export function SecurityPoliciesPanel() {
     lockAdminSession,
     saveSecuritySettings,
     fetchAdminAudit,
+    confirm,
   } = useWorkspace();
 
   const [policy, setPolicy] = useState<SecuritySettings>(
@@ -1647,7 +1783,22 @@ export function SecurityPoliciesPanel() {
             </div>
           </div>
           {adminAuthStatus.sessionValid && (
-            <button type="button" onClick={() => void lockAdminSession()} className={btnDanger}>
+            <button
+              type="button"
+              onClick={async () => {
+                const ok = await confirm({
+                  title: 'Log out & lock Admin session?',
+                  description:
+                    'You will need to enter your Admin passcode again to manage agents, RBAC, workforce, or security settings.',
+                  confirmLabel: 'Yes, Log Out',
+                  cancelLabel: 'No',
+                  tone: 'danger',
+                });
+                if (!ok) return;
+                await lockAdminSession();
+              }}
+              className={btnDanger}
+            >
               <Lock className="h-3.5 w-3.5" />
               Lock Session
             </button>

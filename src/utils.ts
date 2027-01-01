@@ -1,5 +1,7 @@
 import type {
   Agent,
+  AiIssueTier,
+  AiSettings,
   PermissionKey,
   RolePermissionMap,
   SecuritySettings,
@@ -14,6 +16,7 @@ import type {
 } from './types';
 
 export const ALL_ROLES: UserRole[] = [
+  'Super Admin',
   'Admin',
   'Support Lead',
   'Senior Agent',
@@ -25,11 +28,17 @@ export const ROLE_META: Record<
   UserRole,
   { label: string; color: string; bg: string; summary: string }
 > = {
+  'Super Admin': {
+    label: 'Super Admin',
+    color: '#ffffff',
+    bg: '#111111',
+    summary: 'System owner. Exclusive authority to create and manage Admin accounts and full governance.',
+  },
   Admin: {
     label: 'Admin',
     color: 'var(--text)',
     bg: 'var(--surface-2)',
-    summary: 'Full workspace control including RBAC, agent provisioning, workforce, and security.',
+    summary: 'Workspace administrator. Can create and manage agent/staff profiles, RBAC, and workforce.',
   },
   'Support Lead': {
     label: 'Support Lead',
@@ -88,7 +97,7 @@ export const PERMISSION_DEFS: Array<{
   { key: 'manageChannels', label: 'Configure Channels', group: 'Security & System', description: 'Manage Chat, Email, WhatsApp, Messenger & IG' },
   { key: 'manageApiWebhooks', label: 'API & Webhooks', group: 'Security & System', description: 'Access REST API console and outbound webhooks' },
   { key: 'manageSecurity', label: 'Security & Access Policy', group: 'Security & System', description: 'Session timeout, MFA, domains & Admin passcode' },
-  { key: 'manageBackups', label: 'Backup, Import & Reset', group: 'Security & System', description: 'Export/restore full workspace or reset demo data' },
+  { key: 'manageBackups', label: 'Backup, Import & Clear', group: 'Security & System', description: 'Export/restore full workspace or clear workspace records' },
   { key: 'viewAdminAudit', label: 'View Admin Audit Log', group: 'Security & System', description: 'Inspect privileged RBAC, agent & security events' },
 ];
 
@@ -102,6 +111,7 @@ function buildRolePerms(allow: PermissionKey[]): Record<PermissionKey, boolean> 
 }
 
 export const DEFAULT_ROLE_PERMISSIONS: RolePermissionMap = {
+  'Super Admin': buildRolePerms(PERMISSION_DEFS.map((p) => p.key)),
   Admin: buildRolePerms(PERMISSION_DEFS.map((p) => p.key)),
   'Support Lead': buildRolePerms([
     'viewTickets',
@@ -165,6 +175,46 @@ export const DEFAULT_SECURITY_SETTINGS: SecuritySettings = {
   allowAgentExport: false,
 };
 
+export const DEFAULT_AI_SETTINGS: AiSettings = {
+  enabled: false,
+  mode: 'manual',
+  enabledChannels: ['Chat', 'Email', 'WhatsApp', 'Messenger', 'Instagram', 'Web'],
+  autoResolveTier1: true,
+  minConfidenceTier1: 0.8,
+  autoCreateTier2Ticket: true,
+  autoMergeEnabled: true,
+  mergeSimilarityThreshold: 0.84,
+  autoVectorizeKb: true,
+  autoVectorizeTickets: true,
+};
+
+export const AI_TIER_META: Record<
+  AiIssueTier,
+  { label: string; short: string; color: string; bg: string; description: string }
+> = {
+  'Tier 1': {
+    label: 'Tier 1 · AI Resolvable',
+    short: 'T1 AI',
+    color: '#059669',
+    bg: 'rgba(5,150,105,0.12)',
+    description: 'Routine issues fully resolvable by AI using verified Knowledge Base articles.',
+  },
+  'Tier 2': {
+    label: 'Tier 2 · Human Approval',
+    short: 'T2 Approval',
+    color: '#d97706',
+    bg: 'rgba(217,119,6,0.12)',
+    description: 'AI drafts a KB-grounded response and creates a ticket awaiting human approval.',
+  },
+  'Tier 3': {
+    label: 'Tier 3 · Human Handling',
+    short: 'T3 Human',
+    color: '#dc2626',
+    bg: 'rgba(220,38,38,0.12)',
+    description: 'Complex, sensitive, or escalated cases routed purely to human specialists.',
+  },
+};
+
 export function hasPermission(
   state: Pick<WorkspaceState, 'rolePermissions'>,
   agent: Agent | undefined,
@@ -172,6 +222,7 @@ export function hasPermission(
 ): boolean {
   if (!agent) return false;
   if (agent.active === false) return false;
+  if (agent.role === 'Super Admin') return true;
   // Admins always retain core RBAC & agent management lockout protection
   if (agent.role === 'Admin' && (permission === 'manageRbac' || permission === 'manageAgents' || permission === 'manageSecurity')) {
     return true;
@@ -479,3 +530,35 @@ export const I18N: Record<
     searchPlaceholder: 'Buscar tickets, contactos, artículos...',
   },
 };
+
+export function getArticleKbId(
+  article: { id: string; kbCode?: string },
+  index?: number
+): string {
+  if (article.kbCode && article.kbCode.trim()) {
+    return article.kbCode.trim().toUpperCase();
+  }
+  const numMatch = article.id.match(/^kb_(\d+)$/i);
+  if (numMatch) {
+    return `KB-${1000 + Number(numMatch[1])}`;
+  }
+  if (typeof index === 'number' && index >= 0) {
+    return `KB-${1001 + index}`;
+  }
+  const cleaned = article.id.replace(/[^a-z0-9]/gi, '').toUpperCase().slice(-4) || '0001';
+  return `KB-${cleaned}`;
+}
+
+export function nextArticleKbId(articles: Array<{ id: string; kbCode?: string }>): string {
+  let maxNum = 1000;
+  articles.forEach((article, idx) => {
+    const code = getArticleKbId(article, idx);
+    const match = code.match(/(\d+)$/);
+    if (match) {
+      const n = Number(match[1]);
+      if (Number.isFinite(n) && n > maxNum) maxNum = n;
+    }
+  });
+  return `KB-${maxNum + 1}`;
+}
+

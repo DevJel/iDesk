@@ -1,10 +1,11 @@
 import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
-import { createSeedWorkspace } from '../seed';
 import type {
   Account,
   ActivityEvent,
   AdminAuditEntry,
   Agent,
+  AiIssueTier,
+  AiSettings,
   ApprovalRequest,
   Attachment,
   AutomationRule,
@@ -12,6 +13,7 @@ import type {
   CallLog,
   Customer,
   Department,
+  InternalLogEntry,
   KnowledgeArticle,
   Macro,
   NavModule,
@@ -32,8 +34,25 @@ import type {
   WorkforceShift,
   WorkspaceState,
 } from '../types';
-import { hasPermission, playAlertSound, uid } from '../utils';
+import {
+  DEFAULT_AI_SETTINGS,
+  DEFAULT_ROLE_PERMISSIONS,
+  DEFAULT_SECURITY_SETTINGS,
+  hasPermission,
+  nextArticleKbId,
+  playAlertSound,
+  uid,
+} from '../utils';
 import { ConfirmDialog } from '../components/ui';
+
+export interface AuthStatus {
+  hasCredentials: boolean;
+  workspaceInitialized: boolean;
+  envSuperAdminConfigured?: boolean;
+  envAdminConfigured: boolean;
+  allowPublicPortal: boolean;
+  setupContactEmail?: string;
+}
 
 export interface AdminAuthStatus {
   envConfigured: boolean;
@@ -44,9 +63,11 @@ export interface AdminAuthStatus {
 }
 
 export interface AgentCreateInput {
+  username: string;
   name: string;
   email: string;
   role: UserRole;
+  initialPassword: string;
   departmentIds: string[];
   teamId?: string;
   hourlyRate?: number;
@@ -54,6 +75,64 @@ export interface AgentCreateInput {
   skills?: string[];
   shiftLabel?: string;
   active?: boolean;
+}
+
+function createEmptyWorkspaceShell(): WorkspaceState {
+  return {
+    currentAgentId: '',
+    dark: false,
+    accent: 'mono',
+    density: 'comfortable',
+    language: 'English',
+    sound: {
+      master: true,
+      volume: 0.4,
+      newTicket: true,
+      reply: true,
+      slaAlert: true,
+      uiClick: false,
+    },
+    channels: {
+      emailSupportAddress: '',
+      emailAutoReply: false,
+      webFormTitle: 'Submit a Support Request',
+      webFormEnabled: true,
+      chatWidgetGreeting: 'Hi there! How can our support team help today?',
+      chatWidgetEnabled: true,
+      phoneNumber: '',
+      phoneEnabled: false,
+      socialHandle: '',
+      socialEnabled: false,
+      whatsappEnabled: false,
+      messengerEnabled: false,
+      instagramEnabled: false,
+    },
+    departments: [],
+    teams: [],
+    agents: [],
+    accounts: [],
+    customers: [],
+    tickets: [],
+    articles: [],
+    tasks: [],
+    calls: [],
+    events: [],
+    slaPolicies: [],
+    automations: [],
+    macros: [],
+    blueprint: [],
+    savedViews: [],
+    notifications: [],
+    webhooks: [],
+    rolePermissions: DEFAULT_ROLE_PERMISSIONS,
+    shifts: [],
+    security: DEFAULT_SECURITY_SETTINGS,
+    adminAudit: [],
+    aiSettings: DEFAULT_AI_SETTINGS,
+    internalLogs: [],
+    vectorIndex: [],
+    nextTicketNumber: 1001,
+  };
 }
 
 export interface ToastItem {
@@ -84,6 +163,7 @@ interface NewTicketInput {
   classification: TicketClassification;
   assigneeId: string | null;
   tags: string[];
+  relatedArticleIds?: string[];
   parentTicketId?: string;
 }
 
@@ -158,7 +238,15 @@ interface WorkspaceContextValue {
     priority?: TicketPriority;
     departmentId?: string;
     forceNewTicket?: boolean;
-  }) => Promise<{ ticketId: string; ticketNumber: number; created: boolean } | null>;
+  }) => Promise<{
+    ticket?: Ticket;
+    ticketId: string;
+    ticketNumber: number;
+    created: boolean;
+    aiResult?: { tier?: AiIssueTier; confidence?: number; summary?: string } | null;
+    aiError?: string | null;
+    mergedIntoTicketId?: string | null;
+  } | null>;
   sendOmnichannelReply: (payload: {
     ticketId: string;
     body: string;
@@ -174,6 +262,16 @@ interface WorkspaceContextValue {
   confirm: (options: ConfirmOptions) => Promise<boolean>;
   can: (permission: PermissionKey) => boolean;
   switchAgent: (agentId: string) => void;
+  // Production Authentication
+  authStatus: AuthStatus;
+  authChecking: boolean;
+  isAuthenticated: boolean;
+  mustChangePassword: boolean;
+  getAuthHeaders: (json?: boolean) => Record<string, string>;
+  refreshAuthStatus: () => Promise<void>;
+  loginWithPassword: (username: string, password: string) => Promise<{ ok: boolean; error?: string; mustChangePassword?: boolean }>;
+  logoutUser: () => Promise<void>;
+  changePassword: (currentPassword: string, newPassword: string) => Promise<{ ok: boolean; error?: string }>;
   adminAuthStatus: AdminAuthStatus;
   refreshAdminAuthStatus: () => Promise<void>;
   setupAdminPasscode: (passcode: string) => Promise<{ ok: boolean; error?: string }>;
@@ -181,7 +279,7 @@ interface WorkspaceContextValue {
   lockAdminSession: () => Promise<void>;
   saveRolePermissions: (map: RolePermissionMap) => Promise<boolean>;
   createAgentAccount: (input: AgentCreateInput) => Promise<{ ok: boolean; error?: string }>;
-  updateAgentAccount: (id: string, patch: Partial<Agent>) => Promise<{ ok: boolean; error?: string }>;
+  updateAgentAccount: (id: string, patch: Partial<Agent> & { newPassword?: string }) => Promise<{ ok: boolean; error?: string }>;
   deleteAgentAccount: (id: string) => Promise<{ ok: boolean; error?: string }>;
   saveTeam: (team: Omit<Team, 'id'> & { id?: string }) => Promise<{ ok: boolean; error?: string }>;
   deleteTeam: (id: string) => Promise<{ ok: boolean; error?: string }>;
@@ -189,18 +287,101 @@ interface WorkspaceContextValue {
   deleteShift: (id: string) => Promise<{ ok: boolean; error?: string }>;
   saveSecuritySettings: (patch: Partial<SecuritySettings>) => Promise<{ ok: boolean; error?: string }>;
   fetchAdminAudit: () => Promise<AdminAuditEntry[]>;
+  fetchAiStatus: () => Promise<{
+    settings: AiSettings;
+    apiKeyConfigured: boolean;
+    kbVectors: number;
+    ticketVectors: number;
+    totalVectors: number;
+  } | null>;
+  saveAiSettings: (patch: Partial<AiSettings>) => Promise<{ ok: boolean; error?: string }>;
+  runAiVectorize: () => Promise<{
+    ok: boolean;
+    error?: string;
+    kbCount?: number;
+    ticketCount?: number;
+    totalVectors?: number;
+    lastVectorizedAt?: string;
+  }>;
+  analyzeTicketWithAi: (
+    ticketId: string,
+    options?: { applyAutomation?: boolean }
+  ) => Promise<{
+    ok: boolean;
+    error?: string;
+    ticket?: Ticket;
+    analysis?: {
+      tier: AiIssueTier;
+      confidence: number;
+      summary: string;
+      recommendedResponse: string;
+      matchedArticleIds: string[];
+      canAutoResolve: boolean;
+      shouldAutoMerge: boolean;
+      mergeCandidateTicketId: string;
+      reasoning: string;
+    };
+    similarTickets?: Array<{ ticket: Ticket; score: number; sameCustomer: boolean }>;
+    mergedIntoTicketId?: string | null;
+  }>;
+  approveAiDraft: (
+    ticketId: string,
+    body?: string,
+    setStatus?: TicketStatus
+  ) => Promise<{ ok: boolean; error?: string }>;
+  rejectAiDraft: (ticketId: string, reason?: string) => Promise<{ ok: boolean; error?: string }>;
+  autoResolveTicketWithAi: (
+    ticketId: string,
+    body?: string
+  ) => Promise<{ ok: boolean; error?: string }>;
+  findSimilarTickets: (
+    ticketId: string,
+    customerId?: string
+  ) => Promise<{
+    ok: boolean;
+    indexed: boolean;
+    error?: string;
+    matches: Array<{
+      ticketId: string;
+      ticketNumber: number;
+      subject: string;
+      status: TicketStatus;
+      channel: TicketChannel;
+      customerId: string;
+      score: number;
+      aiTier?: AiIssueTier;
+      aiResolved?: boolean;
+    }>;
+  }>;
+  aiMergeTickets: (
+    targetTicketId: string,
+    sourceTicketIds: string[],
+    reason?: string
+  ) => Promise<{ ok: boolean; error?: string }>;
 }
 
 const WorkspaceContext = createContext<WorkspaceContextValue | null>(null);
 
 export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
-  const [state, setState] = useState<WorkspaceState>(() => createSeedWorkspace());
+  const [state, setState] = useState<WorkspaceState>(() => createEmptyWorkspaceShell());
   const [activeModule, setActiveModule] = useState<NavModule>('dashboard');
-  const [selectedTicketId, setSelectedTicketId] = useState<string | null>('tk_1041');
+  const [selectedTicketId, setSelectedTicketId] = useState<string | null>(null);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [isSyncing, setIsSyncing] = useState(false);
   const [syncError, setSyncError] = useState<string | null>(null);
+
+  // Auth tokens live strictly in React memory (never persisted to localStorage or sessionStorage)
+  const [authToken, setAuthToken] = useState<string | null>(null);
+  const [authChecking, setAuthChecking] = useState(true);
+  const [mustChangePassword, setMustChangePassword] = useState(false);
+  const [authStatus, setAuthStatus] = useState<AuthStatus>({
+    hasCredentials: true,
+    workspaceInitialized: false,
+    envAdminConfigured: false,
+    allowPublicPortal: false,
+  });
+
   const [adminToken, setAdminToken] = useState<string | null>(null);
   const [adminAuthStatus, setAdminAuthStatus] = useState<AdminAuthStatus>({
     envConfigured: false,
@@ -217,15 +398,18 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
   const saveTimerRef = useRef<number | null>(null);
   const stateRef = useRef(state);
   stateRef.current = state;
+  const authTokenRef = useRef<string | null>(authToken);
+  authTokenRef.current = authToken;
   const adminTokenRef = useRef<string | null>(adminToken);
   adminTokenRef.current = adminToken;
+
+  const isAuthenticated = Boolean(authToken && state.agents.length > 0);
 
   const getAuthHeaders = useCallback((json = false): Record<string, string> => {
     const headers: Record<string, string> = {};
     if (json) headers['content-type'] = 'application/json';
-    const activeId = stateRef.current.currentAgentId;
-    if (activeId) headers['x-agent-id'] = activeId;
-    if (adminTokenRef.current) headers['authorization'] = `Bearer ${adminTokenRef.current}`;
+    if (authTokenRef.current) headers['authorization'] = `Bearer ${authTokenRef.current}`;
+    if (adminTokenRef.current) headers['x-admin-token'] = adminTokenRef.current;
     return headers;
   }, []);
 
@@ -244,8 +428,27 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
 
   const clearSyncError = useCallback(() => setSyncError(null), []);
 
+  const clearClientSession = useCallback(() => {
+    if (saveTimerRef.current) {
+      window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
+    hydratedRef.current = false;
+    authTokenRef.current = null;
+    adminTokenRef.current = null;
+    setAuthToken(null);
+    setAdminToken(null);
+    setMustChangePassword(false);
+    setAdminAuthStatus((prev) => ({ ...prev, sessionValid: false, expiresAt: null }));
+    setState(createEmptyWorkspaceShell());
+    setSelectedTicketId(null);
+    setActiveModule('dashboard');
+    setSyncError(null);
+  }, []);
+
   const persistWorkspace = useCallback(
     async (snapshot: WorkspaceState): Promise<boolean> => {
+      if (!authTokenRef.current) return false;
       setIsSyncing(true);
       try {
         const res = await fetch('/api/workspace', {
@@ -253,6 +456,10 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
           headers: getAuthHeaders(true),
           body: JSON.stringify(snapshot),
         });
+        if (res.status === 401) {
+          clearClientSession();
+          return false;
+        }
         if (!res.ok) {
           let errText = `Server returned HTTP ${res.status}`;
           try {
@@ -273,22 +480,43 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
         setIsSyncing(false);
       }
     },
-    [getAuthHeaders]
+    [clearClientSession, getAuthHeaders]
   );
 
   const retrySync = useCallback(async () => {
     await persistWorkspace(stateRef.current);
   }, [persistWorkspace]);
 
-  const currentAgent =
-    state.agents.find((a) => a.id === state.currentAgentId) || state.agents[0];
+  const currentAgent: Agent =
+    state.agents.find((a) => a.id === state.currentAgentId) ||
+    state.agents[0] || {
+      id: '',
+      name: '',
+      email: '',
+      role: 'Viewer',
+      departmentIds: [],
+      presence: 'Offline',
+      hourlyRate: 0,
+    };
 
   const can = useCallback(
     (permission: PermissionKey) => hasPermission(state, currentAgent, permission),
     [state, currentAgent]
   );
 
+  const refreshAuthStatus = useCallback(async () => {
+    try {
+      const res = await fetch('/api/auth/status');
+      if (!res.ok) return;
+      const json = (await res.json()) as { data?: AuthStatus };
+      if (json?.data) setAuthStatus(json.data);
+    } catch {
+      // ignore transient errors
+    }
+  }, []);
+
   const refreshAdminAuthStatus = useCallback(async () => {
+    if (!authTokenRef.current) return;
     try {
       const res = await fetch('/api/admin/auth/status', { headers: getAuthHeaders(false) });
       if (!res.ok) return;
@@ -299,44 +527,29 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
     }
   }, [getAuthHeaders]);
 
-  // Hydrate saved state from Express server; seed server immediately if empty
+  // Initial unauthenticated boot check: only inspects /api/auth/status (never leaks workspace data)
   useEffect(() => {
     let active = true;
     (async () => {
+      setAuthChecking(true);
       setIsLoading(true);
       try {
-        const res = await fetch('/api/workspace');
-        if (!res.ok) {
-          throw new Error(`HTTP ${res.status}`);
-        }
-        const json = (await res.json()) as { data?: WorkspaceState | null };
-        if (active && json?.data && Array.isArray(json.data.tickets)) {
-          setState(json.data);
-          setSyncError(null);
-        } else if (active) {
-          // Push initial seeded workspace so REST API routes immediately serve real data
-          await persistWorkspace(stateRef.current);
-        }
-        if (active) {
-          await refreshAdminAuthStatus();
-        }
-      } catch {
-        if (active) {
-          setSyncError('Could not load saved data from server. Running with local starter data.');
-        }
+        await refreshAuthStatus();
       } finally {
-        hydratedRef.current = true;
-        if (active) setIsLoading(false);
+        if (active) {
+          setAuthChecking(false);
+          setIsLoading(false);
+        }
       }
     })();
     return () => {
       active = false;
     };
-  }, [persistWorkspace, refreshAdminAuthStatus]);
+  }, [refreshAuthStatus]);
 
-  // Debounced background sync to Express server
+  // Debounced background sync to Express server (strictly when authenticated & hydrated)
   useEffect(() => {
-    if (!hydratedRef.current) return;
+    if (!hydratedRef.current || !authTokenRef.current || state.agents.length === 0) return;
     if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
     saveTimerRef.current = window.setTimeout(() => {
       void persistWorkspace(state);
@@ -483,6 +696,13 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
           return { ...rule, runCount: rule.runCount + 1 };
         });
 
+        const attachedKbIds = Array.from(
+          new Set(
+            (input.relatedArticleIds || []).filter((id) =>
+              prev.articles.some((a) => a.id === id)
+            )
+          )
+        );
         const customer = customers.find((c) => c.id === customerId);
         createdTicket = {
           id: uid('tk'),
@@ -506,6 +726,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
           slaPolicyId: policy?.id || 'sla_std',
           escalationLevel,
           parentTicketId: input.parentTicketId,
+          relatedArticleIds: attachedKbIds,
           messages: [
             {
               id: uid('msg'),
@@ -520,13 +741,31 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
           timeEntries: [],
           approvals: [],
           history,
+          internalLogs: [
+            {
+              id: uid('ilog'),
+              ticketId: '',
+              actorType: 'agent',
+              actorId: currentAgent.id,
+              actorName: currentAgent.name,
+              action: `Created ticket via ${input.channel}`,
+              details: `Opened with priority ${priority} in ${prev.departments.find((d) => d.id === input.departmentId)?.name || input.departmentId}${attachedKbIds.length > 0 ? ` · Attached ${attachedKbIds.length} KB article(s)` : ''}.`,
+              matchedArticleIds: attachedKbIds.length > 0 ? attachedKbIds : undefined,
+              timestamp: nowIso,
+            },
+          ],
         };
+        createdTicket.internalLogs = createdTicket.internalLogs?.map((l) => ({
+          ...l,
+          ticketId: createdTicket.id,
+        }));
 
         return {
           ...prev,
           customers,
           automations: updatedAutomations,
           tickets: [createdTicket, ...prev.tickets],
+          internalLogs: [...(createdTicket.internalLogs || []), ...(prev.internalLogs || [])].slice(0, 400),
           nextTicketNumber: prev.nextTicketNumber + 1,
           notifications: [
             {
@@ -546,49 +785,101 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
       playAlertSound('ticket', state.sound);
       return createdTicket;
     },
-    [currentAgent.name, state.sound]
+    [currentAgent.id, currentAgent.name, state.sound]
   );
 
   const updateTicket = useCallback(
     (id: string, patch: Partial<Ticket>, auditNote?: string) => {
       setState((prev) => {
         const nowIso = new Date().toISOString();
+        const addedLogs: InternalLogEntry[] = [];
+        const nextTickets = prev.tickets.map((t) => {
+          if (t.id !== id) return t;
+          const nextStatus = patch.status ?? t.status;
+          const resolvedAt =
+            (nextStatus === 'Resolved' || nextStatus === 'Closed') && !t.resolvedAt
+              ? nowIso
+              : nextStatus === 'Open' || nextStatus === 'In Progress'
+              ? undefined
+              : t.resolvedAt;
+          const changes: string[] = [];
+          if (patch.status && patch.status !== t.status) changes.push(`status ${t.status} → ${patch.status}`);
+          if (patch.priority && patch.priority !== t.priority) changes.push(`priority ${t.priority} → ${patch.priority}`);
+          if (patch.assigneeId !== undefined && patch.assigneeId !== t.assigneeId) {
+            const ownerName = prev.agents.find((a) => a.id === patch.assigneeId)?.name || 'Unassigned';
+            changes.push(`owner → ${ownerName}`);
+          }
+          if (patch.departmentId && patch.departmentId !== t.departmentId) {
+            const deptName = prev.departments.find((d) => d.id === patch.departmentId)?.name || patch.departmentId;
+            changes.push(`department → ${deptName}`);
+          }
+          let nextInternalLogs = t.internalLogs || [];
+          if (auditNote || changes.length > 0) {
+            const log: InternalLogEntry = {
+              id: uid('ilog'),
+              ticketId: id,
+              actorType: 'agent',
+              actorId: currentAgent.id,
+              actorName: currentAgent.name,
+              action: auditNote || 'Updated ticket properties',
+              details: changes.length ? changes.join(' · ') : 'Ticket updated manually by agent.',
+              timestamp: nowIso,
+            };
+            addedLogs.push(log);
+            nextInternalLogs = [log, ...nextInternalLogs].slice(0, 150);
+          }
+          return {
+            ...t,
+            ...patch,
+            resolvedAt: patch.resolvedAt !== undefined ? patch.resolvedAt : resolvedAt,
+            updatedAt: nowIso,
+            history: auditNote
+              ? [
+                  ...t.history,
+                  { id: uid('hist'), actor: currentAgent.name, action: auditNote, timestamp: nowIso },
+                ]
+              : t.history,
+            internalLogs: nextInternalLogs,
+          };
+        });
         return {
           ...prev,
-          tickets: prev.tickets.map((t) => {
-            if (t.id !== id) return t;
-            const nextStatus = patch.status ?? t.status;
-            const resolvedAt =
-              (nextStatus === 'Resolved' || nextStatus === 'Closed') && !t.resolvedAt
-                ? nowIso
-                : nextStatus === 'Open' || nextStatus === 'In Progress'
-                ? undefined
-                : t.resolvedAt;
-            return {
-              ...t,
-              ...patch,
-              resolvedAt: patch.resolvedAt !== undefined ? patch.resolvedAt : resolvedAt,
-              updatedAt: nowIso,
-              history: auditNote
-                ? [
-                    ...t.history,
-                    { id: uid('hist'), actor: currentAgent.name, action: auditNote, timestamp: nowIso },
-                  ]
-                : t.history,
-            };
-          }),
+          tickets: nextTickets,
+          internalLogs: addedLogs.length
+            ? [...addedLogs, ...(prev.internalLogs || [])].slice(0, 400)
+            : prev.internalLogs,
         };
       });
     },
-    [currentAgent.name]
+    [currentAgent.id, currentAgent.name]
   );
 
   const deleteTickets = useCallback(
     (ids: string[]) => {
-      setState((prev) => ({
-        ...prev,
-        tickets: prev.tickets.map((t) => (ids.includes(t.id) ? { ...t, deleted: true } : t)),
-      }));
+      const nowIso = new Date().toISOString();
+      setState((prev) => {
+        const addedLogs: InternalLogEntry[] = [];
+        const tickets = prev.tickets.map((t) => {
+          if (!ids.includes(t.id)) return t;
+          const log: InternalLogEntry = {
+            id: uid('ilog'),
+            ticketId: t.id,
+            actorType: 'agent',
+            actorId: currentAgent.id,
+            actorName: currentAgent.name,
+            action: 'Moved ticket to Trash',
+            details: `Ticket #${t.ticketNumber} soft-deleted by ${currentAgent.name}.`,
+            timestamp: nowIso,
+          };
+          addedLogs.push(log);
+          return { ...t, deleted: true, internalLogs: [log, ...(t.internalLogs || [])].slice(0, 150) };
+        });
+        return {
+          ...prev,
+          tickets,
+          internalLogs: [...addedLogs, ...(prev.internalLogs || [])].slice(0, 400),
+        };
+      });
       notify(
         ids.length > 1 ? `${ids.length} tickets moved to Trash` : 'Ticket moved to Trash',
         'warning',
@@ -600,18 +891,43 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
         }
       );
     },
-    [notify]
+    [currentAgent.id, currentAgent.name, notify]
   );
 
   const restoreTickets = useCallback(
     (ids: string[]) => {
-      setState((prev) => ({
-        ...prev,
-        tickets: prev.tickets.map((t) => (ids.includes(t.id) ? { ...t, deleted: false, spam: false } : t)),
-      }));
+      const nowIso = new Date().toISOString();
+      setState((prev) => {
+        const addedLogs: InternalLogEntry[] = [];
+        const tickets = prev.tickets.map((t) => {
+          if (!ids.includes(t.id)) return t;
+          const log: InternalLogEntry = {
+            id: uid('ilog'),
+            ticketId: t.id,
+            actorType: 'agent',
+            actorId: currentAgent.id,
+            actorName: currentAgent.name,
+            action: 'Restored ticket from Trash',
+            details: `Ticket #${t.ticketNumber} restored by ${currentAgent.name}.`,
+            timestamp: nowIso,
+          };
+          addedLogs.push(log);
+          return {
+            ...t,
+            deleted: false,
+            spam: false,
+            internalLogs: [log, ...(t.internalLogs || [])].slice(0, 150),
+          };
+        });
+        return {
+          ...prev,
+          tickets,
+          internalLogs: [...addedLogs, ...(prev.internalLogs || [])].slice(0, 400),
+        };
+      });
       notify(ids.length > 1 ? `${ids.length} tickets restored` : 'Ticket restored', 'success');
     },
-    [notify]
+    [currentAgent.id, currentAgent.name, notify]
   );
 
   const mergeTickets = useCallback(
@@ -632,8 +948,31 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
           },
           ...s.messages,
         ]);
+        const targetLog: InternalLogEntry = {
+          id: uid('ilog'),
+          ticketId: targetId,
+          actorType: 'agent',
+          actorId: currentAgent.id,
+          actorName: currentAgent.name,
+          action: `Manually merged ${sources.length} ticket${sources.length === 1 ? '' : 's'}`,
+          details: `Merged ${sources.map((s) => `#${s.ticketNumber}`).join(', ')} into #${target.ticketNumber}.`,
+          relatedTicketIds: sources.map((s) => s.id),
+          timestamp: nowIso,
+        };
+        const sourceLogs: InternalLogEntry[] = sources.map((s) => ({
+          id: uid('ilog'),
+          ticketId: s.id,
+          actorType: 'agent',
+          actorId: currentAgent.id,
+          actorName: currentAgent.name,
+          action: `Merged into #${target.ticketNumber}`,
+          details: `Consolidated into primary ticket #${target.ticketNumber} by ${currentAgent.name}.`,
+          relatedTicketIds: [targetId],
+          timestamp: nowIso,
+        }));
         return {
           ...prev,
+          internalLogs: [targetLog, ...sourceLogs, ...(prev.internalLogs || [])].slice(0, 400),
           tickets: prev.tickets.map((t) => {
             if (t.id === targetId) {
               return {
@@ -641,6 +980,10 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
                 updatedAt: nowIso,
                 tags: Array.from(new Set([...t.tags, ...sources.flatMap((s) => s.tags)])),
                 messages: [...t.messages, ...mergedMessages],
+                mergedFromTicketIds: Array.from(
+                  new Set([...(t.mergedFromTicketIds || []), ...sources.map((s) => s.id)])
+                ),
+                internalLogs: [targetLog, ...(t.internalLogs || [])].slice(0, 150),
                 history: [
                   ...t.history,
                   {
@@ -653,11 +996,14 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
               };
             }
             if (sourceIds.includes(t.id)) {
+              const sLog = sourceLogs.find((l) => l.ticketId === t.id);
               return {
                 ...t,
                 status: 'Closed' as TicketStatus,
                 mergedIntoId: targetId,
+                aiStatus: 'merged',
                 updatedAt: nowIso,
+                internalLogs: sLog ? [sLog, ...(t.internalLogs || [])].slice(0, 150) : t.internalLogs,
                 history: [
                   ...t.history,
                   {
@@ -675,7 +1021,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
       });
       notify('Tickets merged cleanly', 'success');
     },
-    [currentAgent.name, notify]
+    [currentAgent.id, currentAgent.name, notify]
   );
 
   const addMessage = useCallback(
@@ -691,54 +1037,73 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
       }
     ) => {
       const nowIso = new Date().toISOString();
-      setState((prev) => ({
-        ...prev,
-        tickets: prev.tickets.map((t) => {
-          if (t.id !== ticketId) return t;
-          const nextStatus = payload.setStatus ?? t.status;
-          const isFirstAgentReply = payload.authorType === 'agent' && !t.firstRespondedAt;
-          const resolvedAt =
-            (nextStatus === 'Resolved' || nextStatus === 'Closed') && !t.resolvedAt
-              ? nowIso
-              : t.resolvedAt;
-          return {
-            ...t,
-            status: nextStatus,
-            updatedAt: nowIso,
-            firstRespondedAt: isFirstAgentReply ? nowIso : t.firstRespondedAt,
-            resolvedAt,
-            messages: [
-              ...t.messages,
-              {
-                id: uid('msg'),
-                authorType: payload.authorType,
-                authorName: currentAgent.name,
-                authorEmail: currentAgent.email,
-                channel: t.channel,
-                cc: payload.cc,
-                bcc: payload.bcc,
-                body: payload.body,
-                attachments: payload.attachments,
-                timestamp: nowIso,
-              },
-            ],
-            history: [
-              ...t.history,
-              {
-                id: uid('hist'),
-                actor: currentAgent.name,
-                action:
-                  payload.authorType === 'note'
-                    ? 'Added internal note'
-                    : payload.setStatus
-                    ? `Replied and changed status to ${payload.setStatus}`
-                    : 'Sent public reply',
-                timestamp: nowIso,
-              },
-            ],
-          };
-        }),
-      }));
+      setState((prev) => {
+        const log: InternalLogEntry = {
+          id: uid('ilog'),
+          ticketId,
+          actorType: payload.authorType === 'customer' ? 'system' : 'agent',
+          actorId: currentAgent.id,
+          actorName: currentAgent.name,
+          action:
+            payload.authorType === 'note'
+              ? 'Added private internal note'
+              : payload.setStatus
+              ? `Replied & set status → ${payload.setStatus}`
+              : 'Sent public reply',
+          details: payload.body.slice(0, 160),
+          timestamp: nowIso,
+        };
+        return {
+          ...prev,
+          internalLogs: [log, ...(prev.internalLogs || [])].slice(0, 400),
+          tickets: prev.tickets.map((t) => {
+            if (t.id !== ticketId) return t;
+            const nextStatus = payload.setStatus ?? t.status;
+            const isFirstAgentReply = payload.authorType === 'agent' && !t.firstRespondedAt;
+            const resolvedAt =
+              (nextStatus === 'Resolved' || nextStatus === 'Closed') && !t.resolvedAt
+                ? nowIso
+                : t.resolvedAt;
+            return {
+              ...t,
+              status: nextStatus,
+              updatedAt: nowIso,
+              firstRespondedAt: isFirstAgentReply ? nowIso : t.firstRespondedAt,
+              resolvedAt,
+              internalLogs: [log, ...(t.internalLogs || [])].slice(0, 150),
+              messages: [
+                ...t.messages,
+                {
+                  id: uid('msg'),
+                  authorType: payload.authorType,
+                  authorName: currentAgent.name,
+                  authorEmail: currentAgent.email,
+                  channel: t.channel,
+                  cc: payload.cc,
+                  bcc: payload.bcc,
+                  body: payload.body,
+                  attachments: payload.attachments,
+                  timestamp: nowIso,
+                },
+              ],
+              history: [
+                ...t.history,
+                {
+                  id: uid('hist'),
+                  actor: currentAgent.name,
+                  action:
+                    payload.authorType === 'note'
+                      ? 'Added internal note'
+                      : payload.setStatus
+                      ? `Replied and changed status to ${payload.setStatus}`
+                      : 'Sent public reply',
+                  timestamp: nowIso,
+                },
+              ],
+            };
+          }),
+        };
+      });
     },
     [currentAgent]
   );
@@ -825,28 +1190,42 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
   const resolveApproval = useCallback(
     (ticketId: string, approvalId: string, status: 'Approved' | 'Rejected', comment?: string) => {
       const nowIso = new Date().toISOString();
-      setState((prev) => ({
-        ...prev,
-        tickets: prev.tickets.map((t) =>
-          t.id !== ticketId
-            ? t
-            : {
-                ...t,
-                approvals: t.approvals.map((ap) =>
-                  ap.id === approvalId ? { ...ap, status, comment, resolvedAt: nowIso } : ap
-                ),
-                history: [
-                  ...t.history,
-                  {
-                    id: uid('hist'),
-                    actor: currentAgent.name,
-                    action: `${status} request`,
-                    timestamp: nowIso,
-                  },
-                ],
-              }
-        ),
-      }));
+      setState((prev) => {
+        const log: InternalLogEntry = {
+          id: uid('ilog'),
+          ticketId,
+          actorType: 'agent',
+          actorId: currentAgent.id,
+          actorName: currentAgent.name,
+          action: `${status} approval request`,
+          details: comment || `Approval ${approvalId} marked ${status} by ${currentAgent.name}.`,
+          timestamp: nowIso,
+        };
+        return {
+          ...prev,
+          internalLogs: [log, ...(prev.internalLogs || [])].slice(0, 400),
+          tickets: prev.tickets.map((t) =>
+            t.id !== ticketId
+              ? t
+              : {
+                  ...t,
+                  internalLogs: [log, ...(t.internalLogs || [])].slice(0, 150),
+                  approvals: t.approvals.map((ap) =>
+                    ap.id === approvalId ? { ...ap, status, comment, resolvedAt: nowIso } : ap
+                  ),
+                  history: [
+                    ...t.history,
+                    {
+                      id: uid('hist'),
+                      actor: currentAgent.name,
+                      action: `${status} request`,
+                      timestamp: nowIso,
+                    },
+                  ],
+                }
+          ),
+        };
+      });
       notify(`Request ${status.toLowerCase()}`, status === 'Approved' ? 'success' : 'warning');
     },
     [currentAgent.name, notify]
@@ -944,7 +1323,12 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
       setState((prev) => {
         if (input.id) {
           const existing = prev.articles.find((a) => a.id === input.id)!;
-          result = { ...existing, ...input, updatedAt: nowIso };
+          result = {
+            ...existing,
+            ...input,
+            kbCode: input.kbCode?.trim() || existing.kbCode,
+            updatedAt: nowIso,
+          };
           return {
             ...prev,
             articles: prev.articles.map((a) => (a.id === input.id ? result : a)),
@@ -953,6 +1337,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
         result = {
           ...input,
           id: uid('kb'),
+          kbCode: input.kbCode?.trim() || nextArticleKbId(prev.articles),
           views: 1,
           helpfulYes: 0,
           helpfulNo: 0,
@@ -1224,7 +1609,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
       const json = (await res.json()) as {
         data: { breachedCount: number; checkedAt: string };
       };
-      const wsRes = await fetch('/api/workspace');
+      const wsRes = await fetch('/api/workspace', { headers: getAuthHeaders(false) });
       if (wsRes.ok) {
         const wsJson = (await wsRes.json()) as { data?: WorkspaceState | null };
         if (wsJson?.data && Array.isArray(wsJson.data.tickets)) {
@@ -1345,31 +1730,96 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
   );
 
   const refreshFromServer = useCallback(async () => {
+    if (!authTokenRef.current) return;
     try {
-      const wsRes = await fetch('/api/workspace');
+      const wsRes = await fetch('/api/workspace', { headers: getAuthHeaders(false) });
+      if (wsRes.status === 401) {
+        clearClientSession();
+        return;
+      }
       if (!wsRes.ok) return;
       const wsJson = (await wsRes.json()) as { data?: WorkspaceState | null };
       if (wsJson?.data && Array.isArray(wsJson.data.tickets)) {
         setState(wsJson.data);
+        setSelectedTicketId((prev) => prev || wsJson.data!.tickets[0]?.id || null);
       }
     } catch {
       // ignore transient network error
     }
-  }, []);
+  }, [clearClientSession, getAuthHeaders]);
+
+  const loginWithPassword = useCallback(
+    async (
+      username: string,
+      password: string
+    ): Promise<{ ok: boolean; error?: string; mustChangePassword?: boolean }> => {
+      try {
+        const res = await fetch('/api/auth/login', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ username, password }),
+        });
+        const json = (await res.json().catch(() => ({}))) as {
+          data?: { token: string; expiresAt: string; agent: Agent; mustChangePassword?: boolean };
+          error?: string;
+        };
+        if (!res.ok || !json.data?.token) {
+          return { ok: false, error: json.error || 'Sign-in failed. Check your username and password.' };
+        }
+        authTokenRef.current = json.data.token;
+        setAuthToken(json.data.token);
+        setMustChangePassword(Boolean(json.data.mustChangePassword));
+        await refreshFromServer();
+        await refreshAdminAuthStatus();
+        hydratedRef.current = true;
+        setAuthStatus((prev) => ({ ...prev, hasCredentials: true, workspaceInitialized: true }));
+        notify(`Welcome back, ${json.data.agent.name}`, 'success');
+        return { ok: true, mustChangePassword: Boolean(json.data.mustChangePassword) };
+      } catch {
+        return { ok: false, error: 'Unable to reach the server. Please try again.' };
+      }
+    },
+    [notify, refreshAdminAuthStatus, refreshFromServer]
+  );
+
+  const logoutUser = useCallback(async () => {
+    try {
+      if (authTokenRef.current) {
+        await fetch('/api/auth/logout', { method: 'POST', headers: getAuthHeaders(false) });
+      }
+    } catch {
+      // ignore network error on logout
+    }
+    clearClientSession();
+    await refreshAuthStatus();
+    notify('You have been signed out', 'info');
+  }, [clearClientSession, getAuthHeaders, notify, refreshAuthStatus]);
+
+  const changePassword = useCallback(
+    async (currentPassword: string, newPassword: string): Promise<{ ok: boolean; error?: string }> => {
+      try {
+        const res = await fetch('/api/auth/change-password', {
+          method: 'POST',
+          headers: getAuthHeaders(true),
+          body: JSON.stringify({ currentPassword, newPassword }),
+        });
+        const json = (await res.json().catch(() => ({}))) as { data?: { changed: boolean }; error?: string };
+        if (!res.ok) {
+          return { ok: false, error: json.error || 'Could not update password.' };
+        }
+        setMustChangePassword(false);
+        notify('Password updated successfully', 'success');
+        return { ok: true };
+      } catch {
+        return { ok: false, error: 'Network error updating password.' };
+      }
+    },
+    [getAuthHeaders, notify]
+  );
 
   const switchAgent = useCallback(
-    (agentId: string) => {
-      const target = stateRef.current.agents.find((a) => a.id === agentId);
-      if (!target) return;
-      if (target.active === false) {
-        notify(`${target.name}'s account is suspended and cannot sign in.`, 'warning');
-        return;
-      }
-      if (target.role !== 'Admin' && adminTokenRef.current) {
-        setAdminToken(null);
-      }
-      setState((prev) => ({ ...prev, currentAgentId: agentId }));
-      notify(`Active profile switched to ${target.name} (${target.role})`, 'info');
+    (_agentId: string) => {
+      notify('Account switching is disabled in production. Sign out to use another account.', 'info');
     },
     [notify]
   );
@@ -1493,7 +1943,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
   );
 
   const updateAgentAccount = useCallback(
-    async (id: string, patch: Partial<Agent>): Promise<{ ok: boolean; error?: string }> => {
+    async (id: string, patch: Partial<Agent> & { newPassword?: string }): Promise<{ ok: boolean; error?: string }> => {
       try {
         const res = await fetch(`/api/agents/${encodeURIComponent(id)}`, {
           method: 'PATCH',
@@ -1676,12 +2126,14 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
       forceNewTicket?: boolean;
     }) => {
       try {
-        // Ensure latest workspace is flushed before server routes inbound message
-        await fetch('/api/workspace', {
-          method: 'PUT',
-          headers: getAuthHeaders(true),
-          body: JSON.stringify(state),
-        }).catch(() => {});
+        // Ensure latest workspace is flushed before server routes inbound message (when authenticated)
+        if (authTokenRef.current) {
+          await fetch('/api/workspace', {
+            method: 'PUT',
+            headers: getAuthHeaders(true),
+            body: JSON.stringify(state),
+          }).catch(() => {});
+        }
 
         const res = await fetch('/api/omnichannel/inbound', {
           method: 'POST',
@@ -1689,14 +2141,24 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
           body: JSON.stringify(input),
         });
         const json = (await res.json()) as {
-          data?: { ticketId: string; ticketNumber: number; created: boolean };
+          data?: {
+            ticket?: Ticket;
+            ticketId: string;
+            ticketNumber: number;
+            created: boolean;
+            aiResult?: { tier?: AiIssueTier; confidence?: number; summary?: string } | null;
+            aiError?: string | null;
+            mergedIntoTicketId?: string | null;
+          };
           error?: string;
         };
         if (!res.ok || !json.data) {
           notify(json.error || 'Could not route message', 'error');
           return null;
         }
-        await refreshFromServer();
+        if (authTokenRef.current) {
+          await refreshFromServer();
+        }
         playAlertSound('ticket', state.sound);
         return json.data;
       } catch {
@@ -1756,21 +2218,24 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
   );
 
   const resetDemoData = useCallback(async () => {
-    const fresh = createSeedWorkspace();
     setIsSyncing(true);
     try {
       const resetRes = await fetch('/api/workspace/reset', {
         method: 'POST',
         headers: getAuthHeaders(false),
       });
+      const j = (await resetRes.json().catch(() => ({}))) as {
+        data?: { reset: boolean; workspace?: WorkspaceState };
+        error?: string;
+      };
       if (!resetRes.ok) {
-        const j = (await resetRes.json().catch(() => ({}))) as { error?: string };
         throw new Error(j.error || `HTTP ${resetRes.status}`);
       }
-      setState(fresh);
-      setSelectedTicketId('tk_1041');
-      await persistWorkspace(fresh);
-      notify('Workspace reset to default demo data', 'info');
+      if (j.data?.workspace) {
+        setState(j.data.workspace);
+      }
+      setSelectedTicketId(null);
+      notify('Workspace records cleared to clean production state', 'info');
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Could not reset workspace on server.';
       notify(msg, 'error');
@@ -1778,7 +2243,281 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
     } finally {
       setIsSyncing(false);
     }
-  }, [getAuthHeaders, notify, persistWorkspace]);
+  }, [getAuthHeaders, notify]);
+
+  const fetchAiStatus = useCallback(async () => {
+    try {
+      const res = await fetch('/api/ai/settings', { headers: getAuthHeaders(false) });
+      if (!res.ok) return null;
+      const json = (await res.json()) as {
+        data?: {
+          settings: AiSettings;
+          apiKeyConfigured: boolean;
+          kbVectors: number;
+          ticketVectors: number;
+          totalVectors: number;
+        };
+      };
+      return json.data || null;
+    } catch {
+      return null;
+    }
+  }, [getAuthHeaders]);
+
+  const saveAiSettings = useCallback(
+    async (patch: Partial<AiSettings>) => {
+      try {
+        const res = await fetch('/api/ai/settings', {
+          method: 'PUT',
+          headers: getAuthHeaders(true),
+          body: JSON.stringify(patch),
+        });
+        const json = (await res.json().catch(() => ({}))) as {
+          data?: { settings: AiSettings };
+          error?: string;
+        };
+        if (!res.ok || !json.data) {
+          const error = json.error || `Failed to save AI settings (HTTP ${res.status})`;
+          notify(error, 'error');
+          return { ok: false, error };
+        }
+        setState((prev) => ({ ...prev, aiSettings: json.data!.settings }));
+        notify('AI automation settings saved', 'success');
+        return { ok: true };
+      } catch {
+        const error = 'Network error saving AI settings';
+        notify(error, 'error');
+        return { ok: false, error };
+      }
+    },
+    [getAuthHeaders, notify]
+  );
+
+  const runAiVectorize = useCallback(async () => {
+    try {
+      await persistWorkspace(stateRef.current);
+      const res = await fetch('/api/ai/vectorize', {
+        method: 'POST',
+        headers: getAuthHeaders(true),
+      });
+      const json = (await res.json().catch(() => ({}))) as {
+        data?: {
+          kbCount: number;
+          ticketCount: number;
+          totalVectors: number;
+          lastVectorizedAt: string;
+        };
+        error?: string;
+      };
+      if (!res.ok || !json.data) {
+        const error = json.error || `Vector indexing failed (HTTP ${res.status})`;
+        notify(error, 'error');
+        return { ok: false, error };
+      }
+      await refreshFromServer();
+      notify(`Indexed ${json.data.kbCount} KB articles and ${json.data.ticketCount} tickets`, 'success');
+      return { ok: true, ...json.data };
+    } catch {
+      const error = 'Network error building vector index';
+      notify(error, 'error');
+      return { ok: false, error };
+    }
+  }, [getAuthHeaders, notify, persistWorkspace, refreshFromServer]);
+
+  const analyzeTicketWithAi = useCallback(
+    async (ticketId: string, options?: { applyAutomation?: boolean }) => {
+      try {
+        await persistWorkspace(stateRef.current);
+        const res = await fetch('/api/ai/analyze', {
+          method: 'POST',
+          headers: getAuthHeaders(true),
+          body: JSON.stringify({ ticketId, applyAutomation: Boolean(options?.applyAutomation) }),
+        });
+        const json = (await res.json().catch(() => ({}))) as {
+          data?: {
+            ticket: Ticket;
+            analysis: {
+              tier: AiIssueTier;
+              confidence: number;
+              summary: string;
+              recommendedResponse: string;
+              matchedArticleIds: string[];
+              canAutoResolve: boolean;
+              shouldAutoMerge: boolean;
+              mergeCandidateTicketId: string;
+              reasoning: string;
+            };
+            similarTickets?: Array<{ ticket: Ticket; score: number; sameCustomer: boolean }>;
+            mergedIntoTicketId?: string | null;
+          };
+          error?: string;
+        };
+        if (!res.ok || !json.data) {
+          const error = json.error || `AI analysis failed (HTTP ${res.status})`;
+          notify(error, 'error');
+          return { ok: false, error };
+        }
+        await refreshFromServer();
+        if (json.data.mergedIntoTicketId) {
+          setSelectedTicketId(json.data.mergedIntoTicketId);
+          notify('AI auto-merged duplicate same-customer case', 'info');
+        } else {
+          notify(`AI classified as ${json.data.analysis.tier}`, 'success');
+        }
+        return { ok: true, ...json.data };
+      } catch {
+        const error = 'Network error running AI analysis';
+        notify(error, 'error');
+        return { ok: false, error };
+      }
+    },
+    [getAuthHeaders, notify, persistWorkspace, refreshFromServer]
+  );
+
+  const approveAiDraft = useCallback(
+    async (ticketId: string, body?: string, setStatus?: TicketStatus) => {
+      try {
+        await persistWorkspace(stateRef.current);
+        const res = await fetch(`/api/ai/tickets/${encodeURIComponent(ticketId)}/approve`, {
+          method: 'POST',
+          headers: getAuthHeaders(true),
+          body: JSON.stringify({ body, setStatus }),
+        });
+        const json = (await res.json().catch(() => ({}))) as { error?: string };
+        if (!res.ok) {
+          const error = json.error || `Approval failed (HTTP ${res.status})`;
+          notify(error, 'error');
+          return { ok: false, error };
+        }
+        await refreshFromServer();
+        notify('AI draft approved and sent', 'success');
+        return { ok: true };
+      } catch {
+        const error = 'Network error approving AI draft';
+        notify(error, 'error');
+        return { ok: false, error };
+      }
+    },
+    [getAuthHeaders, notify, persistWorkspace, refreshFromServer]
+  );
+
+  const rejectAiDraft = useCallback(
+    async (ticketId: string, reason?: string) => {
+      try {
+        await persistWorkspace(stateRef.current);
+        const res = await fetch(`/api/ai/tickets/${encodeURIComponent(ticketId)}/reject`, {
+          method: 'POST',
+          headers: getAuthHeaders(true),
+          body: JSON.stringify({ reason }),
+        });
+        const json = (await res.json().catch(() => ({}))) as { error?: string };
+        if (!res.ok) {
+          const error = json.error || `Rejection failed (HTTP ${res.status})`;
+          notify(error, 'error');
+          return { ok: false, error };
+        }
+        await refreshFromServer();
+        notify('Moved ticket to purely human handling (Tier 3)', 'info');
+        return { ok: true };
+      } catch {
+        const error = 'Network error rejecting AI draft';
+        notify(error, 'error');
+        return { ok: false, error };
+      }
+    },
+    [getAuthHeaders, notify, persistWorkspace, refreshFromServer]
+  );
+
+  const autoResolveTicketWithAi = useCallback(
+    async (ticketId: string, body?: string) => {
+      try {
+        await persistWorkspace(stateRef.current);
+        const res = await fetch(`/api/ai/tickets/${encodeURIComponent(ticketId)}/auto-resolve`, {
+          method: 'POST',
+          headers: getAuthHeaders(true),
+          body: JSON.stringify({ body }),
+        });
+        const json = (await res.json().catch(() => ({}))) as { error?: string };
+        if (!res.ok) {
+          const error = json.error || `Auto-resolve failed (HTTP ${res.status})`;
+          notify(error, 'error');
+          return { ok: false, error };
+        }
+        await refreshFromServer();
+        notify('Ticket resolved by AI using KB response', 'success');
+        return { ok: true };
+      } catch {
+        const error = 'Network error auto-resolving ticket';
+        notify(error, 'error');
+        return { ok: false, error };
+      }
+    },
+    [getAuthHeaders, notify, persistWorkspace, refreshFromServer]
+  );
+
+  const findSimilarTickets = useCallback(
+    async (ticketId: string, customerId?: string) => {
+      try {
+        const params = new URLSearchParams({ ticketId });
+        if (customerId) params.set('customerId', customerId);
+        const res = await fetch(`/api/ai/similar?${params.toString()}`, {
+          headers: getAuthHeaders(false),
+        });
+        const json = (await res.json().catch(() => ({}))) as {
+          data?: {
+            indexed: boolean;
+            matches: Array<{
+              ticketId: string;
+              ticketNumber: number;
+              subject: string;
+              status: TicketStatus;
+              channel: TicketChannel;
+              customerId: string;
+              score: number;
+              aiTier?: AiIssueTier;
+              aiResolved?: boolean;
+            }>;
+          };
+          error?: string;
+        };
+        if (!res.ok || !json.data) {
+          return { ok: false, indexed: false, error: json.error || 'Similarity lookup failed', matches: [] };
+        }
+        return { ok: true, indexed: json.data.indexed, matches: json.data.matches };
+      } catch {
+        return { ok: false, indexed: false, error: 'Network error loading similar cases', matches: [] };
+      }
+    },
+    [getAuthHeaders]
+  );
+
+  const aiMergeTickets = useCallback(
+    async (targetTicketId: string, sourceTicketIds: string[], reason?: string) => {
+      try {
+        await persistWorkspace(stateRef.current);
+        const res = await fetch('/api/ai/merge', {
+          method: 'POST',
+          headers: getAuthHeaders(true),
+          body: JSON.stringify({ targetTicketId, sourceTicketIds, reason }),
+        });
+        const json = (await res.json().catch(() => ({}))) as { error?: string };
+        if (!res.ok) {
+          const error = json.error || `Merge failed (HTTP ${res.status})`;
+          notify(error, 'error');
+          return { ok: false, error };
+        }
+        await refreshFromServer();
+        setSelectedTicketId(targetTicketId);
+        notify('Merged matching case and recorded internal log', 'success');
+        return { ok: true };
+      } catch {
+        const error = 'Network error merging tickets';
+        notify(error, 'error');
+        return { ok: false, error };
+      }
+    },
+    [getAuthHeaders, notify, persistWorkspace, refreshFromServer]
+  );
 
   return (
     <WorkspaceContext.Provider
@@ -1843,6 +2582,15 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
         confirm,
         can,
         switchAgent,
+        authStatus,
+        authChecking,
+        isAuthenticated,
+        mustChangePassword,
+        getAuthHeaders,
+        refreshAuthStatus,
+        loginWithPassword,
+        logoutUser,
+        changePassword,
         adminAuthStatus,
         refreshAdminAuthStatus,
         setupAdminPasscode,
@@ -1858,6 +2606,15 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
         deleteShift,
         saveSecuritySettings,
         fetchAdminAudit,
+        fetchAiStatus,
+        saveAiSettings,
+        runAiVectorize,
+        analyzeTicketWithAi,
+        approveAiDraft,
+        rejectAiDraft,
+        autoResolveTicketWithAi,
+        findSimilarTickets,
+        aiMergeTickets,
       }}
     >
       {children}

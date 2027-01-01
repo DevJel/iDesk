@@ -1058,6 +1058,7 @@ export function createSeedWorkspace(): WorkspaceState {
     articles: [
       {
         id: 'kb_1',
+        kbCode: 'KB-1001',
         title: 'Fixing Timezone Mismatches in Automated Reminders',
         category: 'Scheduling & Alerts',
         summary: 'How to enforce IANA timezone identifiers (e.g., Asia/Jakarta) across cron jobs and SMS queues.',
@@ -1073,6 +1074,7 @@ export function createSeedWorkspace(): WorkspaceState {
       },
       {
         id: 'kb_2',
+        kbCode: 'KB-1002',
         title: 'Zebra ZT411 Label Printer Spooler Tuning',
         category: 'Hardware & Field Ops',
         summary: 'Recommended burst pacing and ack timeout values to prevent skipped thermal shipping labels.',
@@ -1088,6 +1090,7 @@ export function createSeedWorkspace(): WorkspaceState {
       },
       {
         id: 'kb_3',
+        kbCode: 'KB-1003',
         title: 'Configuring Shopify Mobile Chat Widget Safe-Area Offsets',
         category: 'Integrations & API',
         summary: 'Avoid overlapping checkout CTAs on iOS Safari using data-mobile-offset attributes.',
@@ -1103,6 +1106,7 @@ export function createSeedWorkspace(): WorkspaceState {
       },
       {
         id: 'kb_4',
+        kbCode: 'KB-1004',
         title: 'Webhook Idempotency & Retry Backoff Guide',
         category: 'Integrations & API',
         summary: 'Prevent duplicate order updates by validating X-iDesk-Event-Id headers on your endpoint.',
@@ -1118,6 +1122,7 @@ export function createSeedWorkspace(): WorkspaceState {
       },
       {
         id: 'kb_5',
+        kbCode: 'KB-1005',
         title: 'Internal Escalation Runbook for SLA Breaches',
         category: 'Internal Playbooks',
         summary: 'Required steps when an Enterprise or At Risk ticket crosses 75% of its SLA window.',
@@ -1133,6 +1138,7 @@ export function createSeedWorkspace(): WorkspaceState {
       },
       {
         id: 'kb_6',
+        kbCode: 'KB-1006',
         title: 'Setting Up SAML 2.0 Single Sign-On with Okta',
         category: 'Security & Access',
         summary: 'Step-by-step identity provider mapping using ACS URL, Entity ID, and group claims.',

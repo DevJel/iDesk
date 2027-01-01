@@ -143,6 +143,67 @@ export interface Ticket {
   timeEntries: TimeEntry[];
   approvals: ApprovalRequest[];
   history: AuditEvent[];
+  aiTier?: AiIssueTier;
+  aiStatus?: 'idle' | 'analyzed' | 'pending_approval' | 'auto_resolved' | 'human_handoff' | 'merged' | 'error';
+  aiConfidence?: number;
+  aiSummary?: string;
+  aiReasoning?: string;
+  aiRecommendedResponse?: string;
+  aiMatchedArticleIds?: string[];
+  relatedArticleIds?: string[];
+  aiResolved?: boolean;
+  aiResolvedAt?: string;
+  aiPendingApproval?: boolean;
+  aiLastAnalyzedAt?: string;
+  aiSimilarityScore?: number;
+  aiSimilarTicketIds?: string[];
+  mergedFromTicketIds?: string[];
+  internalLogs?: InternalLogEntry[];
+}
+
+export type AiIssueTier = 'Tier 1' | 'Tier 2' | 'Tier 3';
+
+export type AiOperationMode = 'manual' | 'ai_powered';
+
+export interface AiSettings {
+  enabled: boolean;
+  mode: AiOperationMode;
+  enabledChannels: TicketChannel[];
+  autoResolveTier1: boolean;
+  minConfidenceTier1: number;
+  autoCreateTier2Ticket: boolean;
+  autoMergeEnabled: boolean;
+  mergeSimilarityThreshold: number;
+  autoVectorizeKb: boolean;
+  autoVectorizeTickets: boolean;
+  lastVectorizedAt?: string;
+}
+
+export interface InternalLogEntry {
+  id: string;
+  ticketId: string;
+  actorType: 'ai' | 'agent' | 'system';
+  actorId?: string;
+  actorName: string;
+  action: string;
+  details: string;
+  tier?: AiIssueTier;
+  confidence?: number;
+  similarityScore?: number;
+  matchedArticleIds?: string[];
+  relatedTicketIds?: string[];
+  timestamp: string;
+}
+
+export interface VectorEntry {
+  id: string;
+  kind: 'kb' | 'ticket';
+  refId: string;
+  customerId?: string;
+  title?: string;
+  text: string;
+  embedding: number[];
+  updatedAt: string;
 }
 
 export interface Customer {
@@ -184,7 +245,7 @@ export interface Department {
   leadId: string;
 }
 
-export type UserRole = 'Admin' | 'Support Lead' | 'Senior Agent' | 'Agent' | 'Viewer';
+export type UserRole = 'Super Admin' | 'Admin' | 'Support Lead' | 'Senior Agent' | 'Agent' | 'Viewer';
 
 export type PermissionKey =
   | 'viewTickets'
@@ -269,6 +330,7 @@ export interface Team {
 
 export interface Agent {
   id: string;
+  username?: string;
   name: string;
   email: string;
   role: UserRole;
@@ -286,6 +348,7 @@ export interface Agent {
 
 export interface KnowledgeArticle {
   id: string;
+  kbCode?: string;
   title: string;
   category: string;
   summary: string;
@@ -476,5 +539,8 @@ export interface WorkspaceState {
   shifts?: WorkforceShift[];
   security?: SecuritySettings;
   adminAudit?: AdminAuditEntry[];
+  aiSettings?: AiSettings;
+  internalLogs?: InternalLogEntry[];
+  vectorIndex?: VectorEntry[];
   nextTicketNumber: number;
 }

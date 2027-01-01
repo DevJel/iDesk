@@ -6,6 +6,7 @@ import {
   CheckCircle2,
   Clock,
   Copy,
+  ExternalLink,
   FileText,
   GitMerge,
   History,
@@ -15,6 +16,7 @@ import {
   Play,
   Plus,
   RotateCcw,
+  Search,
   Send,
   ShieldCheck,
   SlidersHorizontal,
@@ -41,6 +43,7 @@ import {
   formatDateTime,
   formatDurationMins,
   formatRelativeTime,
+  getArticleKbId,
   getSlaInfo,
   uid,
 } from '../utils';
@@ -55,8 +58,13 @@ import {
   PriorityLabel,
   StatusIndicator,
 } from './ui';
+import {
+  AiTierBadge,
+  TicketAiTriageCard,
+  TicketInternalLogsPanel,
+} from './AiAssistantPanel';
 
-type CenterTab = 'conversations' | 'resolution' | 'time' | 'tasks' | 'approval' | 'history';
+type CenterTab = 'conversations' | 'internal_logs' | 'resolution' | 'time' | 'tasks' | 'approval' | 'history';
 type RightTab = 'blueprint' | 'sla' | 'history' | 'kb';
 
 export function TicketDetailConsole({
@@ -71,6 +79,7 @@ export function TicketDetailConsole({
   const {
     state,
     currentAgent,
+    setActiveModule,
     openTicket,
     updateTicket,
     deleteTickets,
@@ -103,6 +112,7 @@ export function TicketDetailConsole({
   const [attachments, setAttachments] = useState<Attachment[]>([]);
   const [sendStatus, setSendStatus] = useState<TicketStatus | ''>('');
   const [newTag, setNewTag] = useState('');
+  const [kbAttachQuery, setKbAttachQuery] = useState('');
   const [showMacros, setShowMacros] = useState(false);
   const [mergeOpen, setMergeOpen] = useState(false);
   const [mergeTargetId, setMergeTargetId] = useState('');
@@ -560,6 +570,7 @@ export function TicketDetailConsole({
           ] as const
         ).map((tab) => {
           const Icon = tab.icon;
+          const kbCount = (ticket.relatedArticleIds || []).length;
           return (
             <button
               key={tab.id}
@@ -572,7 +583,10 @@ export function TicketDetailConsole({
               }`}
             >
               <Icon className="h-3.5 w-3.5" />
-              {tab.label}
+              <span>
+                {tab.label}
+                {tab.id === 'kb' && kbCount > 0 ? ` (${kbCount})` : ''}
+              </span>
             </button>
           );
         })}
@@ -725,44 +739,241 @@ export function TicketDetailConsole({
           </div>
         )}
 
-        {rightTab === 'kb' && (
-          <div className="space-y-2">
-            <h3 className="text-xs font-semibold text-[var(--ink)]">Suggested Articles</h3>
-            {suggestedArticles.map((article) => (
-              <div
-                key={article.id}
-                className="rounded-lg border border-[var(--line)] bg-[var(--bg)] p-3"
-              >
-                <div className="flex items-start gap-2">
-                  <FileText className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--primary)]" />
-                  <div className="min-w-0">
-                    <div className="text-xs font-semibold text-[var(--ink)]">{article.title}</div>
-                    <p className="mt-0.5 line-clamp-2 text-[11px] text-[var(--ink-3)]">
-                      {article.summary}
-                    </p>
-                  </div>
+        {rightTab === 'kb' && (() => {
+          const attachedIds = ticket.relatedArticleIds || [];
+          const attachedArticles = attachedIds
+            .map((id) => state.articles.find((a) => a.id === id))
+            .filter((a): a is NonNullable<typeof a> => Boolean(a));
+          const q = kbAttachQuery.trim().toLowerCase();
+          const attachableArticles = state.articles
+            .filter((a) => a.status !== 'Archived' && !attachedIds.includes(a.id))
+            .filter((a) => {
+              if (!q) return true;
+              const idx = state.articles.findIndex((x) => x.id === a.id);
+              const code = getArticleKbId(a, idx);
+              return `${code} ${a.title} ${a.category} ${a.tags.join(' ')}`.toLowerCase().includes(q);
+            })
+            .slice(0, 6);
+
+          const openKb = (articleId: string) => {
+            try {
+              window.sessionStorage.setItem('idesk_open_kb_id', articleId);
+            } catch {
+              // ignore storage error
+            }
+            setActiveModule('kb');
+          };
+
+          const attachKb = (articleId: string, kbLabel: string, title: string) => {
+            const next = Array.from(new Set([...attachedIds, articleId]));
+            updateTicket(
+              ticket.id,
+              { relatedArticleIds: next },
+              `Attached KB ${kbLabel} (${title})`
+            );
+            notify(`Attached ${kbLabel} to #${ticket.ticketNumber}`, 'success');
+          };
+
+          const detachKb = async (articleId: string, kbLabel: string, title: string) => {
+            const ok = await confirm({
+              title: `Detach ${kbLabel} from #${ticket.ticketNumber}?`,
+              description: `"${title}" will be unlinked from this ticket. The article stays in the Knowledge Base.`,
+              confirmLabel: 'Yes, Detach',
+              cancelLabel: 'No',
+              tone: 'danger',
+            });
+            if (!ok) return;
+            const next = attachedIds.filter((id) => id !== articleId);
+            updateTicket(
+              ticket.id,
+              { relatedArticleIds: next },
+              `Detached KB ${kbLabel} (${title})`
+            );
+            notify(`Detached ${kbLabel} from #${ticket.ticketNumber}`, 'info');
+          };
+
+          return (
+            <div className="space-y-4">
+              {/* Attached KB Articles */}
+              <div className="space-y-2">
+                <div className="flex items-center justify-between">
+                  <h3 className="text-xs font-semibold text-[var(--ink)]">
+                    Attached KB ({attachedArticles.length})
+                  </h3>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setCenterTab('conversations');
-                    setReplyMode('agent');
-                    setReplyBody((prev) =>
-                      prev
-                        ? `${prev}\n\nHelpful guide — ${article.title}:\n${article.body}`
-                        : `Here is a helpful guide for this issue — ${article.title}:\n\n${article.body}`
+                {attachedArticles.length === 0 ? (
+                  <p className="rounded-lg border border-dashed border-[var(--line)] bg-[var(--bg)] p-3 text-[11px] text-[var(--ink-3)]">
+                    No KB articles attached yet. Search below to link one.
+                  </p>
+                ) : (
+                  attachedArticles.map((article) => {
+                    const idx = state.articles.findIndex((x) => x.id === article.id);
+                    const kbId = getArticleKbId(article, idx);
+                    return (
+                      <div
+                        key={article.id}
+                        className="rounded-lg border border-[var(--primary)]/30 bg-[var(--primary-soft)]/25 p-3"
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <span className="inline-block rounded bg-[var(--surface)] px-1.5 py-0.5 font-mono-num text-[10px] font-bold text-[var(--ink)]">
+                              {kbId}
+                            </span>
+                            <div className="mt-1 text-xs font-semibold text-[var(--ink)]">
+                              {article.title}
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            aria-label={`Detach ${kbId}`}
+                            onClick={() => void detachKb(article.id, kbId, article.title)}
+                            className="shrink-0 rounded p-1 text-[var(--ink-3)] hover:bg-[var(--red-soft)] hover:text-[var(--red)]"
+                          >
+                            <X className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                        <div className="mt-2 flex flex-wrap items-center gap-3 text-[11px]">
+                          <button
+                            type="button"
+                            onClick={() => openKb(article.id)}
+                            className="inline-flex items-center gap-1 font-medium text-[var(--ink-2)] hover:text-[var(--ink)]"
+                          >
+                            <ExternalLink className="h-3 w-3" />
+                            Open
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setCenterTab('conversations');
+                              setReplyMode('agent');
+                              setReplyBody((prev) =>
+                                prev
+                                  ? `${prev}\n\nHelpful guide — [${kbId}] ${article.title}:\n${article.body}`
+                                  : `Here is a helpful guide for this issue — [${kbId}] ${article.title}:\n\n${article.body}`
+                              );
+                              setContextDrawerOpen(false);
+                              notify(`Inserted ${kbId} into reply`, 'info');
+                            }}
+                            className="font-semibold text-[var(--primary)] hover:underline"
+                          >
+                            Insert into Reply
+                          </button>
+                        </div>
+                      </div>
                     );
-                    setContextDrawerOpen(false);
-                    notify('Inserted article into reply', 'info');
-                  }}
-                  className="mt-2 text-[11px] font-semibold text-[var(--primary)] hover:underline"
-                >
-                  Insert into Reply
-                </button>
+                  })
+                )}
               </div>
-            ))}
-          </div>
-        )}
+
+              {/* Search & Attach KB Picker */}
+              <div className="space-y-2 border-t border-[var(--line)] pt-3">
+                <h3 className="text-xs font-semibold text-[var(--ink)]">Attach KB Article</h3>
+                <div className="relative">
+                  <Search className="absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--ink-3)]" />
+                  <input
+                    value={kbAttachQuery}
+                    onChange={(e) => setKbAttachQuery(e.target.value)}
+                    placeholder="Search KB ID or title..."
+                    className="h-8 w-full rounded-lg border border-[var(--line)] bg-[var(--surface)] pl-8 pr-2.5 text-xs focus:border-[var(--primary)] focus:outline-none"
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  {attachableArticles.length === 0 ? (
+                    <div className="text-[11px] text-[var(--ink-3)]">No matching KB articles.</div>
+                  ) : (
+                    attachableArticles.map((article) => {
+                      const idx = state.articles.findIndex((x) => x.id === article.id);
+                      const kbId = getArticleKbId(article, idx);
+                      return (
+                        <div
+                          key={article.id}
+                          className="flex items-center justify-between gap-2 rounded-lg border border-[var(--line)] bg-[var(--bg)] px-2.5 py-2"
+                        >
+                          <div className="min-w-0">
+                            <span className="font-mono-num text-[10px] font-semibold text-[var(--ink-3)]">
+                              {kbId}
+                            </span>
+                            <div className="truncate text-[11px] font-medium text-[var(--ink)]">
+                              {article.title}
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => attachKb(article.id, kbId, article.title)}
+                            className="inline-flex shrink-0 items-center gap-0.5 rounded-md border border-[var(--line)] bg-[var(--surface)] px-2 py-1 text-[10px] font-semibold text-[var(--primary-ink)] hover:border-[var(--primary)]"
+                          >
+                            <Plus className="h-2.5 w-2.5" />
+                            Attach
+                          </button>
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+              </div>
+
+              {/* Suggested Articles */}
+              <div className="space-y-2 border-t border-[var(--line)] pt-3">
+                <h3 className="text-xs font-semibold text-[var(--ink)]">Suggested Articles</h3>
+                {suggestedArticles.map((article) => {
+                  const idx = state.articles.findIndex((x) => x.id === article.id);
+                  const kbId = getArticleKbId(article, idx);
+                  const alreadyAttached = attachedIds.includes(article.id);
+                  return (
+                    <div
+                      key={article.id}
+                      className="rounded-lg border border-[var(--line)] bg-[var(--bg)] p-3"
+                    >
+                      <div className="flex items-start gap-2">
+                        <FileText className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--primary)]" />
+                        <div className="min-w-0">
+                          <span className="rounded bg-[var(--surface-2)] px-1.5 py-0.5 font-mono-num text-[10px] font-semibold text-[var(--ink-2)]">
+                            {kbId}
+                          </span>
+                          <div className="mt-1 text-xs font-semibold text-[var(--ink)]">
+                            {article.title}
+                          </div>
+                          <p className="mt-0.5 line-clamp-2 text-[11px] text-[var(--ink-3)]">
+                            {article.summary}
+                          </p>
+                        </div>
+                      </div>
+                      <div className="mt-2 flex flex-wrap items-center gap-3 text-[11px]">
+                        {!alreadyAttached && (
+                          <button
+                            type="button"
+                            onClick={() => attachKb(article.id, kbId, article.title)}
+                            className="inline-flex items-center gap-0.5 font-semibold text-[var(--ink)] hover:underline"
+                          >
+                            <Plus className="h-3 w-3" />
+                            Attach
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setCenterTab('conversations');
+                            setReplyMode('agent');
+                            setReplyBody((prev) =>
+                              prev
+                                ? `${prev}\n\nHelpful guide — [${kbId}] ${article.title}:\n${article.body}`
+                                : `Here is a helpful guide for this issue — [${kbId}] ${article.title}:\n\n${article.body}`
+                            );
+                            setContextDrawerOpen(false);
+                            notify(`Inserted ${kbId} into reply`, 'info');
+                          }}
+                          className="font-semibold text-[var(--primary)] hover:underline"
+                        >
+                          Insert into Reply
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          );
+        })()}
       </div>
     </div>
   );
@@ -807,6 +1018,12 @@ export function TicketDetailConsole({
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5 sm:shrink-0 sm:gap-2">
+          <AiTierBadge
+            tier={ticket.aiTier}
+            aiResolved={ticket.aiResolved}
+            aiPendingApproval={ticket.aiPendingApproval}
+            compact
+          />
           <StatusIndicator status={ticket.status} />
 
           {/* Responsive Drawer Triggers for Properties & Context */}
@@ -918,6 +1135,7 @@ export function TicketDetailConsole({
             {(
               [
                 { id: 'conversations', label: 'Conversations', count: ticket.messages.length },
+                { id: 'internal_logs', label: 'Internal Logs', count: ticket.internalLogs?.length || 0 },
                 { id: 'resolution', label: 'Resolution' },
                 { id: 'time', label: 'Time Entry', count: ticket.timeEntries.length },
                 { id: 'tasks', label: 'Tasks', count: ticketTasks.length },
@@ -946,6 +1164,14 @@ export function TicketDetailConsole({
           <div className="min-h-0 flex-1 overflow-y-auto p-3.5 sm:p-5">
             {centerTab === 'conversations' && (
               <div className="mx-auto max-w-3xl space-y-4">
+                <TicketAiTriageCard
+                  ticket={ticket}
+                  onInsertReply={(text) => {
+                    setReplyMode('agent');
+                    setReplyBody((prev) => (prev ? `${prev}\n\n${text}` : text));
+                    notify('Inserted AI KB response into composer', 'info');
+                  }}
+                />
                 {ticket.messages.map((msg) => {
                   const isNote = msg.authorType === 'note';
                   const isSystem = msg.authorType === 'system';
@@ -1591,6 +1817,8 @@ export function TicketDetailConsole({
                 </div>
               </div>
             )}
+
+            {centerTab === 'internal_logs' && <TicketInternalLogsPanel ticket={ticket} />}
 
             {centerTab === 'history' && (
               <div className="mx-auto max-w-2xl rounded-xl border border-[var(--line)] bg-[var(--surface)]">

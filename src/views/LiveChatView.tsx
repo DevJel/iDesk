@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
+  BookOpen,
   CheckCircle2,
   ExternalLink,
   Globe,
@@ -10,12 +11,13 @@ import {
   Phone,
   Search,
   Send,
+  Sparkles,
   User,
   X,
 } from 'lucide-react';
 import { useWorkspace } from '../context/WorkspaceContext';
 import type { TicketChannel, TicketPriority, TicketStatus } from '../types';
-import { CHANNEL_META, formatDateTime, formatRelativeTime, getSlaInfo } from '../utils';
+import { CHANNEL_META, formatDateTime, formatRelativeTime, getArticleKbId, getSlaInfo } from '../utils';
 import {
   Avatar,
   btnPrimary,
@@ -28,6 +30,7 @@ import {
   PriorityLabel,
   StatusIndicator,
 } from '../components/ui';
+import { AiTierBadge } from '../components/AiAssistantPanel';
 
 const CHANNEL_FILTERS: Array<'All' | TicketChannel> = [
   'All',
@@ -48,10 +51,13 @@ export function LiveChatView({
     state,
     selectedTicketId,
     setSelectedTicketId,
+    setActiveModule,
     openTicket,
     updateTicket,
     sendOmnichannelReply,
     applyMacro,
+    analyzeTicketWithAi,
+    notify,
     confirm,
     can,
   } = useWorkspace();
@@ -62,10 +68,16 @@ export function LiveChatView({
   const [replyMode, setReplyMode] = useState<'agent' | 'note'>('agent');
   const [replyText, setReplyText] = useState('');
   const [sending, setSending] = useState(false);
+  const [aiDrafting, setAiDrafting] = useState(false);
+  const [aiSuggestedKbIds, setAiSuggestedKbIds] = useState<string[]>([]);
   const [sendError, setSendError] = useState<string | null>(null);
   const [mobileShowThread, setMobileShowThread] = useState(false);
   const [detailsDrawerOpen, setDetailsDrawerOpen] = useState(false);
   const endRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    setAiSuggestedKbIds([]);
+  }, [selectedTicketId]);
 
   const conversations = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -478,6 +490,12 @@ export function LiveChatView({
                   </div>
                   <div className="flex items-center gap-2 text-[11px] text-[var(--ink-3)]">
                     <span>{CHANNEL_META[activeTicket.channel].label}</span>
+                    <AiTierBadge
+                      tier={activeTicket.aiTier}
+                      aiResolved={activeTicket.aiResolved}
+                      aiPendingApproval={activeTicket.aiPendingApproval}
+                      compact
+                    />
                     <span>·</span>
                     <StatusIndicator status={activeTicket.status} />
                     <span className="hidden sm:inline">·</span>
@@ -621,28 +639,124 @@ export function LiveChatView({
                   </button>
                 </div>
 
-                {state.macros.length > 0 && (
-                  <select
-                    defaultValue=""
-                    onChange={(e) => {
-                      const macro = state.macros.find((m) => m.id === e.target.value);
-                      if (macro) {
-                        const text = applyMacro(activeTicket.id, macro);
-                        setReplyText((prev) => (prev ? `${prev}\n\n${text}` : text));
+                <div className="flex flex-wrap items-center gap-2">
+                  <LoadingButton
+                    type="button"
+                    loading={aiDrafting}
+                    loadingText="Drafting…"
+                    disabled={!can('replyTickets')}
+                    onClick={async () => {
+                      setAiDrafting(true);
+                      setSendError(null);
+                      const res = await analyzeTicketWithAi(activeTicket.id, { applyAutomation: false });
+                      setAiDrafting(false);
+                      if (!res.ok) {
+                        setSendError(res.error || 'AI draft unavailable');
+                        return;
                       }
-                      e.target.value = '';
+                      const suggested = res.analysis?.recommendedResponse || '';
+                      const matchedIds = res.analysis?.matchedArticleIds || [];
+                      setAiSuggestedKbIds(matchedIds);
+                      if (suggested) {
+                        setReplyMode('agent');
+                        setReplyText(suggested);
+                        notify(
+                          `AI (${res.analysis?.tier}) draft inserted${matchedIds.length ? ` with ${matchedIds.length} related KB` : ''}`,
+                          'success'
+                        );
+                      }
                     }}
-                    className="h-7 max-w-[180px] rounded-md border border-[var(--line)] bg-[var(--surface)] px-2 text-[11px] text-[var(--ink-2)]"
+                    className="inline-flex h-7 items-center gap-1 rounded-md border border-[var(--primary)]/35 bg-[var(--primary-soft)] px-2.5 text-[11px] font-semibold text-[var(--primary-ink)] hover:opacity-90 disabled:opacity-50"
                   >
-                    <option value="">Insert Macro...</option>
-                    {state.macros.map((m) => (
-                      <option key={m.id} value={m.id}>
-                        {m.name}
-                      </option>
-                    ))}
-                  </select>
-                )}
+                    <Sparkles className="h-3 w-3" />
+                    AI Suggest
+                  </LoadingButton>
+                  {state.macros.length > 0 && (
+                    <select
+                      defaultValue=""
+                      onChange={(e) => {
+                        const macro = state.macros.find((m) => m.id === e.target.value);
+                        if (macro) {
+                          const text = applyMacro(activeTicket.id, macro);
+                          setReplyText((prev) => (prev ? `${prev}\n\n${text}` : text));
+                        }
+                        e.target.value = '';
+                      }}
+                      className="h-7 max-w-[180px] rounded-md border border-[var(--line)] bg-[var(--surface)] px-2 text-[11px] text-[var(--ink-2)]"
+                    >
+                      <option value="">Insert Macro...</option>
+                      {state.macros.map((m) => (
+                        <option key={m.id} value={m.id}>
+                          {m.name}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                </div>
               </div>
+
+              {(() => {
+                const kbIds =
+                  aiSuggestedKbIds.length > 0
+                    ? aiSuggestedKbIds
+                    : activeTicket.aiMatchedArticleIds || [];
+                const related = state.articles.filter((a) => kbIds.includes(a.id));
+                if (related.length === 0) return null;
+                return (
+                  <div className="flex flex-wrap items-center gap-1.5 rounded-lg border border-[var(--line)] bg-[var(--bg)] px-2.5 py-1.5">
+                    <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-[var(--ink-3)]">
+                      <BookOpen className="h-3 w-3" />
+                      Related KB:
+                    </span>
+                    {related.map((art) => {
+                      const artIdx = state.articles.findIndex((x) => x.id === art.id);
+                      const kbId = getArticleKbId(art, artIdx);
+                      return (
+                        <span
+                          key={art.id}
+                          className="inline-flex items-center gap-1 rounded border border-[var(--line)] bg-[var(--surface)] px-1.5 py-0.5 text-[10px]"
+                        >
+                          <button
+                            type="button"
+                            onClick={() => {
+                              try {
+                                window.sessionStorage.setItem('idesk_open_kb_id', art.id);
+                              } catch {
+                                // ignore storage error
+                              }
+                              setActiveModule('kb');
+                            }}
+                            title={`Open ${kbId}: ${art.title}`}
+                            className="inline-flex items-center gap-1 font-medium text-[var(--ink-2)] hover:text-[var(--ink)]"
+                          >
+                            <span className="font-mono-num font-semibold text-[var(--ink)]">
+                              {kbId}
+                            </span>
+                            <span className="max-w-[160px] truncate">{art.title}</span>
+                          </button>
+                          {can('replyTickets') && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setReplyMode('agent');
+                                setReplyText((prev) =>
+                                  prev
+                                    ? `${prev}\nReference: [${kbId}] ${art.title}`
+                                    : `Reference: [${kbId}] ${art.title}`
+                                );
+                              }}
+                              title="Insert KB reference into reply"
+                              className="rounded px-1 text-[9px] font-semibold text-[var(--primary-ink)] hover:bg-[var(--primary-soft)]"
+                            >
+                              +Cite
+                            </button>
+                          )}
+                        </span>
+                      );
+                    })}
+                  </div>
+                );
+              })()}
 
               <div className="flex items-end gap-2">
                 <textarea

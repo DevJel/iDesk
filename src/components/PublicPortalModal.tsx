@@ -1,8 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { ArrowRight, CheckCircle2, Mail, MessageSquare, Send } from 'lucide-react';
+import { ArrowRight, CheckCircle2, GitMerge, Mail, MessageSquare, Send, Sparkles } from 'lucide-react';
 import { useWorkspace } from '../context/WorkspaceContext';
-import type { ThreadMessage, TicketChannel, TicketPriority } from '../types';
-import { CHANNEL_META, formatDateTime } from '../utils';
+import type { AiIssueTier, ThreadMessage, TicketChannel, TicketPriority, TicketStatus } from '../types';
+import { AI_TIER_META, CHANNEL_META, formatDateTime } from '../utils';
 import { btnPrimary, btnSecondary, ChannelIcon, fieldClass, InlineAlert, InputLabel, LoadingButton, Modal } from './ui';
 
 type PortalTab = 'Chat' | 'Email' | 'WhatsApp' | 'Messenger' | 'Instagram';
@@ -44,6 +44,10 @@ export function PublicPortalModal({
     ticketNumber: number;
     email: string;
     messages: ThreadMessage[];
+    status?: TicketStatus;
+    aiTier?: AiIssueTier;
+    aiResolved?: boolean;
+    aiPendingApproval?: boolean;
   } | null>(null);
   const [followUp, setFollowUp] = useState('');
   const [lastReceipt, setLastReceipt] = useState<{
@@ -51,6 +55,11 @@ export function PublicPortalModal({
     ticketNumber: number;
     channel: TicketChannel;
     created: boolean;
+    mergedIntoTicketId?: string | null;
+    aiTier?: AiIssueTier;
+    aiResolved?: boolean;
+    aiPendingApproval?: boolean;
+    aiError?: string;
   } | null>(null);
 
   const threadEndRef = useRef<HTMLDivElement>(null);
@@ -71,10 +80,27 @@ export function PublicPortalModal({
           `/api/public/chat/${encodeURIComponent(chatSession.ticketId)}?email=${encodeURIComponent(chatSession.email)}`
         );
         if (!res.ok) return;
-        const json = (await res.json()) as { data?: { messages?: ThreadMessage[] } };
+        const json = (await res.json()) as {
+          data?: {
+            messages?: ThreadMessage[];
+            status?: TicketStatus;
+            aiTier?: AiIssueTier;
+            aiResolved?: boolean;
+            aiPendingApproval?: boolean;
+          };
+        };
         if (active && Array.isArray(json.data?.messages)) {
           setChatSession((prev) =>
-            prev ? { ...prev, messages: json.data!.messages! } : prev
+            prev
+              ? {
+                  ...prev,
+                  messages: json.data!.messages!,
+                  status: json.data!.status ?? prev.status,
+                  aiTier: json.data!.aiTier ?? prev.aiTier,
+                  aiResolved: json.data!.aiResolved ?? prev.aiResolved,
+                  aiPendingApproval: json.data!.aiPendingApproval ?? prev.aiPendingApproval,
+                }
+              : prev
           );
         }
       } catch {
@@ -129,11 +155,20 @@ export function PublicPortalModal({
       return;
     }
 
+    const aiTier = result.ticket?.aiTier ?? result.aiResult?.tier;
+    const aiResolved = Boolean(result.ticket?.aiResolved);
+    const aiPendingApproval = Boolean(result.ticket?.aiPendingApproval);
+
     setLastReceipt({
       ticketId: result.ticketId,
       ticketNumber: result.ticketNumber,
       channel,
       created: result.created,
+      mergedIntoTicketId: result.mergedIntoTicketId,
+      aiTier,
+      aiResolved,
+      aiPendingApproval,
+      aiError: result.aiError || undefined,
     });
 
     if (channel === 'Chat' && email.trim()) {
@@ -141,6 +176,10 @@ export function PublicPortalModal({
         ticketId: result.ticketId,
         ticketNumber: result.ticketNumber,
         email: email.trim(),
+        status: result.ticket?.status,
+        aiTier,
+        aiResolved,
+        aiPendingApproval,
         messages: [
           {
             id: 'local_first',
@@ -177,9 +216,28 @@ export function PublicPortalModal({
         `/api/public/chat/${encodeURIComponent(chatSession.ticketId)}?email=${encodeURIComponent(chatSession.email)}`
       ).catch(() => null);
       if (threadRes?.ok) {
-        const json = (await threadRes.json()) as { data?: { messages?: ThreadMessage[] } };
+        const json = (await threadRes.json()) as {
+          data?: {
+            messages?: ThreadMessage[];
+            status?: TicketStatus;
+            aiTier?: AiIssueTier;
+            aiResolved?: boolean;
+            aiPendingApproval?: boolean;
+          };
+        };
         if (Array.isArray(json.data?.messages)) {
-          setChatSession((prev) => (prev ? { ...prev, messages: json.data!.messages! } : prev));
+          setChatSession((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  messages: json.data!.messages!,
+                  status: json.data!.status ?? prev.status,
+                  aiTier: json.data!.aiTier ?? prev.aiTier,
+                  aiResolved: json.data!.aiResolved ?? prev.aiResolved,
+                  aiPendingApproval: json.data!.aiPendingApproval ?? prev.aiPendingApproval,
+                }
+              : prev
+          );
         }
       }
     }
@@ -259,11 +317,39 @@ export function PublicPortalModal({
         {/* Live Chat Active Thread View */}
         {channel === 'Chat' && chatSession ? (
           <div className="space-y-3">
-            <div className="flex items-center justify-between text-xs">
-              <span className="inline-flex items-center gap-1.5 font-semibold text-[var(--ink)]">
-                <MessageSquare className="h-3.5 w-3.5 text-[var(--chart-1)]" />
-                Active Chat Session · <span className="font-mono-num">#{chatSession.ticketNumber}</span>
-              </span>
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="inline-flex items-center gap-1.5 font-semibold text-[var(--ink)]">
+                  <MessageSquare className="h-3.5 w-3.5 text-[var(--chart-1)]" />
+                  Active Chat Session · <span className="font-mono-num">#{chatSession.ticketNumber}</span>
+                </span>
+                {chatSession.status && (
+                  <span className="rounded bg-[var(--surface-2)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--ink-2)]">
+                    {chatSession.status}
+                  </span>
+                )}
+                {chatSession.aiResolved && (
+                  <span
+                    className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-semibold"
+                    style={{ backgroundColor: 'rgba(5,150,105,0.14)', color: '#059669' }}
+                  >
+                    <CheckCircle2 className="h-2.5 w-2.5" />
+                    AI Resolved
+                  </span>
+                )}
+                {!chatSession.aiResolved && chatSession.aiTier && (
+                  <span
+                    className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-semibold"
+                    style={{
+                      backgroundColor: AI_TIER_META[chatSession.aiTier].bg,
+                      color: AI_TIER_META[chatSession.aiTier].color,
+                    }}
+                  >
+                    <Sparkles className="h-2.5 w-2.5" />
+                    {AI_TIER_META[chatSession.aiTier].short}
+                  </span>
+                )}
+              </div>
               <button
                 type="button"
                 onClick={() => setChatSession(null)}
@@ -325,12 +411,48 @@ export function PublicPortalModal({
         ) : (
           <form onSubmit={handleSubmitNew} className="space-y-3">
             {lastReceipt && (
-              <div className="flex items-center gap-2 rounded-lg bg-[var(--green-soft)] px-3 py-2 text-xs font-medium text-[var(--green)]">
-                <CheckCircle2 className="h-4 w-4 shrink-0" />
-                <span>
-                  {lastReceipt.created ? 'Created' : 'Threaded into'} Ticket #{lastReceipt.ticketNumber} via{' '}
-                  {lastReceipt.channel}.
-                </span>
+              <div className="space-y-2">
+                <div className="flex flex-wrap items-center gap-2 rounded-lg bg-[var(--green-soft)] px-3 py-2 text-xs font-medium text-[var(--green)]">
+                  <CheckCircle2 className="h-4 w-4 shrink-0" />
+                  <span>
+                    {lastReceipt.created ? 'Created' : 'Threaded into'} Ticket #{lastReceipt.ticketNumber} via{' '}
+                    {lastReceipt.channel}.
+                  </span>
+                  {lastReceipt.aiResolved && (
+                    <span className="rounded bg-[var(--surface)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--green)]">
+                      AI Resolved
+                    </span>
+                  )}
+                  {!lastReceipt.aiResolved && lastReceipt.aiTier && (
+                    <span
+                      className="rounded px-1.5 py-0.5 text-[10px] font-semibold"
+                      style={{
+                        backgroundColor: AI_TIER_META[lastReceipt.aiTier].bg,
+                        color: AI_TIER_META[lastReceipt.aiTier].color,
+                      }}
+                    >
+                      {AI_TIER_META[lastReceipt.aiTier].label}
+                    </span>
+                  )}
+                  {lastReceipt.aiPendingApproval && !lastReceipt.aiResolved && (
+                    <span className="rounded bg-[var(--amber-soft)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--amber)]">
+                      Queued for review
+                    </span>
+                  )}
+                </div>
+                {lastReceipt.mergedIntoTicketId && (
+                  <div className="flex items-center gap-2 rounded-lg border border-[var(--line)] bg-[var(--surface-2)] px-3 py-2 text-xs text-[var(--ink-2)]">
+                    <GitMerge className="h-3.5 w-3.5 shrink-0" />
+                    <span>
+                      Matched an existing active case for your account and merged into the same ticket thread.
+                    </span>
+                  </div>
+                )}
+                {lastReceipt.aiError && (
+                  <div className="rounded-lg border border-[var(--amber)]/30 bg-[var(--amber-soft)] px-3 py-2 text-xs text-[var(--amber)]">
+                    AI triage unavailable right now — your request has been queued for our human support team.
+                  </div>
+                )}
               </div>
             )}
 

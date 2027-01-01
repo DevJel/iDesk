@@ -11,7 +11,10 @@ import {
   ChevronRight,
   Headphones,
   Keyboard,
+  KeyRound,
   LayoutDashboard,
+  Lock,
+  LogOut,
   Menu,
   MessageSquare,
   Moon,
@@ -28,6 +31,7 @@ import type { NavModule } from '../types';
 import { getSlaInfo, I18N } from '../utils';
 import { Avatar, btnPrimary, btnSecondary, Modal, Spinner } from './ui';
 import { RoleBadge } from './AdminGovernancePanels';
+import { ChangePasswordModal } from './ChangePasswordModal';
 
 export function AppShell({
   onOpenSearch,
@@ -51,7 +55,10 @@ export function AppShell({
     dismissToast,
     isSyncing,
     can,
-    switchAgent,
+    confirm,
+    adminAuthStatus,
+    lockAdminSession,
+    logoutUser,
   } = useWorkspace();
 
   const [collapsed, setCollapsed] = useState(false);
@@ -59,6 +66,7 @@ export function AppShell({
   const [notifOpen, setNotifOpen] = useState(false);
   const [profileOpen, setProfileOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const [changePwOpen, setChangePwOpen] = useState(false);
   const notifRef = useRef<HTMLDivElement>(null);
   const profileRef = useRef<HTMLDivElement>(null);
 
@@ -447,48 +455,18 @@ export function AppShell({
                       ))}
                     </div>
                   </div>
-                  <div className="border-b border-[var(--line)] p-2">
-                    <div className="px-2 py-1 text-[10px] font-semibold text-[var(--ink-3)]">
-                      Switch Active Agent
-                    </div>
-                    {state.agents.map((agent) => {
-                      const suspended = agent.active === false;
-                      return (
-                        <button
-                          key={agent.id}
-                          type="button"
-                          disabled={suspended}
-                          onClick={() => {
-                            switchAgent(agent.id);
-                            setProfileOpen(false);
-                          }}
-                          className={`flex w-full items-center justify-between gap-2 rounded-md px-2 py-2 text-left text-xs sm:py-1.5 ${
-                            suspended
-                              ? 'cursor-not-allowed opacity-50 text-[var(--ink-3)]'
-                              : 'text-[var(--ink)] hover:bg-[var(--surface-2)]'
-                          }`}
-                        >
-                          <span className="flex min-w-0 items-center gap-2">
-                            <Avatar name={agent.name} src={agent.avatarUrl} size={20} />
-                            <span className="truncate">{agent.name}</span>
-                          </span>
-                          <span className="flex shrink-0 items-center gap-1.5">
-                            {suspended ? (
-                              <span className="rounded bg-[var(--red-soft)] px-1.5 py-0.5 text-[9px] font-semibold text-[var(--red)]">
-                                Suspended
-                              </span>
-                            ) : (
-                              <RoleBadge role={agent.role} />
-                            )}
-                            {agent.id === currentAgent.id && (
-                              <Check className="h-3.5 w-3.5 text-[var(--primary)]" />
-                            )}
-                          </span>
-                        </button>
-                      );
-                    })}
-                  </div>
-                  <div className="p-2">
+                  <div className="space-y-0.5 p-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setProfileOpen(false);
+                        setChangePwOpen(true);
+                      }}
+                      className="flex w-full items-center gap-2 rounded-md px-2 py-2 text-xs text-[var(--ink-2)] hover:bg-[var(--surface-2)] hover:text-[var(--ink)] sm:py-1.5"
+                    >
+                      <KeyRound className="h-3.5 w-3.5" />
+                      Change Password
+                    </button>
                     <button
                       type="button"
                       onClick={() => {
@@ -499,6 +477,46 @@ export function AppShell({
                     >
                       <Settings className="h-3.5 w-3.5" />
                       Workspace Setup
+                    </button>
+                    {adminAuthStatus?.sessionValid && (
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          setProfileOpen(false);
+                          const ok = await confirm({
+                            title: 'Lock elevated Admin session?',
+                            description: 'Your elevated Admin passcode session will end and require your passcode to unlock again.',
+                            confirmLabel: 'Yes, Lock',
+                            cancelLabel: 'No',
+                            tone: 'danger',
+                          });
+                          if (!ok) return;
+                          await lockAdminSession();
+                        }}
+                        className="flex w-full items-center gap-2 rounded-md px-2 py-2 text-xs text-[var(--red)] hover:bg-[var(--red-soft)] sm:py-1.5"
+                      >
+                        <Lock className="h-3.5 w-3.5" />
+                        Lock Admin Session
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        setProfileOpen(false);
+                        const ok = await confirm({
+                          title: `Sign out ${currentAgent.name}?`,
+                          description: 'Your active session will be revoked and you will be returned to the sign-in screen.',
+                          confirmLabel: 'Yes, Sign Out',
+                          cancelLabel: 'No',
+                          tone: 'danger',
+                        });
+                        if (!ok) return;
+                        await logoutUser();
+                      }}
+                      className="flex w-full items-center gap-2 rounded-md px-2 py-2 text-xs text-[var(--red)] hover:bg-[var(--red-soft)] sm:py-1.5"
+                    >
+                      <LogOut className="h-3.5 w-3.5" />
+                      Sign Out
                     </button>
                   </div>
                 </div>
@@ -570,6 +588,8 @@ export function AppShell({
           ))}
         </div>
       </Modal>
+
+      <ChangePasswordModal open={changePwOpen} onClose={() => setChangePwOpen(false)} />
     </div>
   );
 }

@@ -32,11 +32,14 @@ import {
   PriorityLabel,
   StatusIndicator,
 } from '../components/ui';
+import { AiTierBadge } from '../components/AiAssistantPanel';
 
 type ViewKey =
   | 'all'
   | 'mine'
   | 'unassigned'
+  | 'ai_approval'
+  | 'ai_resolved'
   | 'overdue'
   | 'urgent'
   | 'onhold'
@@ -91,6 +94,8 @@ export function TicketsView({ onNewTicket }: { onNewTicket: () => void }) {
       all: live.length,
       mine: open.filter((t) => t.assigneeId === currentAgent.id).length,
       unassigned: open.filter((t) => !t.assigneeId).length,
+      ai_approval: open.filter((t) => Boolean(t.aiPendingApproval)).length,
+      ai_resolved: live.filter((t) => Boolean(t.aiResolved)).length,
       overdue: open.filter((t) => getSlaInfo(t).state === 'breached').length,
       urgent: open.filter((t) => t.priority === 'Urgent' || t.priority === 'High').length,
       onhold: live.filter((t) => t.status === 'On Hold').length,
@@ -103,6 +108,8 @@ export function TicketsView({ onNewTicket }: { onNewTicket: () => void }) {
     { id: 'all', label: 'All Tickets', count: counts.all },
     { id: 'mine', label: 'My Open', count: counts.mine },
     { id: 'unassigned', label: 'Unassigned', count: counts.unassigned },
+    { id: 'ai_approval', label: 'AI Approval', count: counts.ai_approval },
+    { id: 'ai_resolved', label: 'AI Resolved', count: counts.ai_resolved },
     { id: 'overdue', label: 'Overdue SLA', count: counts.overdue },
     { id: 'urgent', label: 'High & Urgent', count: counts.urgent },
     { id: 'onhold', label: 'On Hold', count: counts.onhold },
@@ -122,6 +129,12 @@ export function TicketsView({ onNewTicket }: { onNewTicket: () => void }) {
         }
         if (activeView === 'unassigned') {
           if (t.assigneeId || t.status === 'Resolved' || t.status === 'Closed') return false;
+        }
+        if (activeView === 'ai_approval') {
+          if (!t.aiPendingApproval || t.status === 'Resolved' || t.status === 'Closed') return false;
+        }
+        if (activeView === 'ai_resolved') {
+          if (!t.aiResolved) return false;
         }
         if (activeView === 'overdue') {
           if (getSlaInfo(t).state !== 'breached') return false;
@@ -706,7 +719,15 @@ export function TicketsView({ onNewTicket }: { onNewTicket: () => void }) {
                             <ChannelIcon channel={ticket.channel} colored className="h-3 w-3 shrink-0" />
                             <span className="truncate">{customer?.name || 'Contact'}</span>
                           </span>
-                          <PriorityLabel priority={ticket.priority} />
+                          <div className="flex shrink-0 items-center gap-1.5">
+                            <AiTierBadge
+                              tier={ticket.aiTier}
+                              aiResolved={ticket.aiResolved}
+                              aiPendingApproval={ticket.aiPendingApproval}
+                              compact
+                            />
+                            <PriorityLabel priority={ticket.priority} />
+                          </div>
                         </div>
                       </button>
                     );
@@ -766,6 +787,12 @@ export function TicketsView({ onNewTicket }: { onNewTicket: () => void }) {
                         </div>
 
                         <div className="flex shrink-0 flex-wrap items-center gap-2.5 sm:gap-3.5">
+                          <AiTierBadge
+                            tier={ticket.aiTier}
+                            aiResolved={ticket.aiResolved}
+                            aiPendingApproval={ticket.aiPendingApproval}
+                            compact
+                          />
                           <PriorityLabel priority={ticket.priority} />
                           <StatusIndicator status={ticket.status} />
                           <span
@@ -814,6 +841,7 @@ export function TicketsView({ onNewTicket }: { onNewTicket: () => void }) {
                     </th>
                     <th className="px-3 py-2.5">ID</th>
                     <th className="px-3 py-2.5">Subject</th>
+                    <th className="px-3 py-2.5">AI Tier</th>
                     <th className="px-3 py-2.5">Contact</th>
                     <th className="px-3 py-2.5">Status</th>
                     <th className="px-3 py-2.5">Priority</th>
@@ -852,6 +880,18 @@ export function TicketsView({ onNewTicket }: { onNewTicket: () => void }) {
                           >
                             {ticket.subject}
                           </button>
+                        </td>
+                        <td className="px-3 py-2.5">
+                          {ticket.aiTier || ticket.aiResolved || ticket.aiPendingApproval ? (
+                            <AiTierBadge
+                              tier={ticket.aiTier}
+                              aiResolved={ticket.aiResolved}
+                              aiPendingApproval={ticket.aiPendingApproval}
+                              compact
+                            />
+                          ) : (
+                            <span className="text-[11px] text-[var(--ink-3)]">—</span>
+                          )}
                         </td>
                         <td className="px-3 py-2.5 text-[var(--ink-2)]">
                           {customer?.name || '—'}
@@ -952,6 +992,16 @@ export function TicketsView({ onNewTicket }: { onNewTicket: () => void }) {
                             <div className="mt-1.5 text-xs font-semibold text-[var(--ink)]">
                               {ticket.subject}
                             </div>
+                            {(ticket.aiTier || ticket.aiResolved || ticket.aiPendingApproval) && (
+                              <div className="mt-1.5">
+                                <AiTierBadge
+                                  tier={ticket.aiTier}
+                                  aiResolved={ticket.aiResolved}
+                                  aiPendingApproval={ticket.aiPendingApproval}
+                                  compact
+                                />
+                              </div>
+                            )}
                             <div className="mt-2.5 flex items-center justify-between gap-2 text-[11px] text-[var(--ink-3)]">
                               <span className="truncate">{customer?.name || 'Contact'}</span>
                               {agent && <Avatar name={agent.name} src={agent.avatarUrl} size={20} />}

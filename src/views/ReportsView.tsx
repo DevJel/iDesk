@@ -11,9 +11,9 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { Download } from 'lucide-react';
+import { Bot, CheckCircle2, Download, GitMerge, UserCheck } from 'lucide-react';
 import { useWorkspace } from '../context/WorkspaceContext';
-import { exportCsv, formatDurationMins, getSlaInfo } from '../utils';
+import { AI_TIER_META, exportCsv, formatDurationMins, getSlaInfo } from '../utils';
 import { Avatar, btnSecondary } from '../components/ui';
 
 const PRIORITY_FILL: Record<string, string> = {
@@ -86,8 +86,24 @@ export function ReportsView() {
       };
     });
 
+    const aiResolvedCount = tickets.filter((t) => t.aiResolved).length;
+    const humanResolvedCount = resolved.filter((t) => !t.aiResolved).length;
+    const aiPendingApprovalCount = tickets.filter((t) => t.aiPendingApproval && !t.aiResolved).length;
+    const mergedCasesCount = state.tickets.filter(
+      (t) =>
+        Boolean(t.mergedIntoId) &&
+        (deptFilter === 'All' || t.departmentId === deptFilter)
+    ).length;
+    const byAiTier = [
+      { key: 'tier1', name: AI_TIER_META['Tier 1'].label, count: tickets.filter((t) => t.aiTier === 'Tier 1').length, color: AI_TIER_META['Tier 1'].color },
+      { key: 'tier2', name: AI_TIER_META['Tier 2'].label, count: tickets.filter((t) => t.aiTier === 'Tier 2').length, color: AI_TIER_META['Tier 2'].color },
+      { key: 'tier3', name: AI_TIER_META['Tier 3'].label, count: tickets.filter((t) => t.aiTier === 'Tier 3').length, color: AI_TIER_META['Tier 3'].color },
+      { key: 'untriaged', name: 'Untriaged', count: tickets.filter((t) => !t.aiTier).length, color: 'var(--ink-3)' },
+    ];
+
     return {
       total: tickets.length,
+      tickets,
       resolvedRate: tickets.length ? Math.round((resolved.length / tickets.length) * 100) : 0,
       slaRate: tickets.length ? Math.round((slaMetCount / tickets.length) * 100) : 100,
       totalMins,
@@ -95,18 +111,26 @@ export function ReportsView() {
       byPriority,
       byDepartment,
       agentStats,
+      aiResolvedCount,
+      humanResolvedCount,
+      aiPendingApprovalCount,
+      mergedCasesCount,
+      byAiTier,
     };
   }, [state.tickets, state.departments, state.agents, deptFilter]);
 
   const handleExport = () => {
     exportCsv('idesk-analytics-report.csv', [
-      ['Agent', 'Assigned', 'Resolved', 'SLA Compliance %', 'Time Logged (mins)'],
-      ...analytics.agentStats.map((s) => [
-        s.agent.name,
-        s.assignedCount,
-        s.solvedCount,
-        `${s.slaRate}%`,
-        s.mins,
+      ['Ticket #', 'Subject', 'Status', 'Priority', 'Channel', 'AI Tier', 'AI Resolved', 'Owner'],
+      ...analytics.tickets.map((t) => [
+        `#${t.ticketNumber}`,
+        t.subject,
+        t.status,
+        t.priority,
+        t.channel,
+        t.aiTier ? AI_TIER_META[t.aiTier].label : 'Untriaged',
+        t.aiResolved ? 'Yes' : 'No',
+        state.agents.find((a) => a.id === t.assigneeId)?.name || 'Unassigned',
       ]),
     ]);
     notify('Exported analytics report CSV', 'success');
@@ -253,6 +277,84 @@ export function ReportsView() {
               </div>
             ))}
           </div>
+        </div>
+      </div>
+
+      {/* AI Handling & Tier Breakdown */}
+      <div className="rounded-xl border border-[var(--line)] bg-[var(--surface)] p-4 sm:p-5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="flex items-center gap-2 text-sm font-semibold text-[var(--ink)]">
+              <Bot className="h-4 w-4 text-[var(--ink-2)]" />
+              AI Handling & Tier Breakdown
+            </h3>
+            <p className="text-xs text-[var(--ink-3)]">
+              AI-resolved vs. human-resolved tickets, tier categorization, and auto-merged duplicate cases.
+            </p>
+          </div>
+          <span className="rounded bg-[var(--surface-2)] px-2 py-0.5 text-[11px] font-medium text-[var(--ink-2)]">
+            {state.aiSettings?.enabled && state.aiSettings?.mode === 'ai_powered'
+              ? 'Mode: AI-Powered'
+              : 'Mode: Manual'}
+          </span>
+        </div>
+
+        <div className="mt-4 grid grid-cols-2 gap-3 lg:grid-cols-4">
+          <div className="rounded-lg border border-[var(--line)] bg-[var(--bg)] p-3.5">
+            <div className="flex items-center gap-1.5 text-[11px] font-medium text-[var(--ink-3)]">
+              <CheckCircle2 className="h-3.5 w-3.5" style={{ color: '#059669' }} />
+              AI Resolved
+            </div>
+            <div className="mt-1 font-mono-num text-xl font-bold text-[var(--ink)]">
+              {analytics.aiResolvedCount}
+            </div>
+          </div>
+          <div className="rounded-lg border border-[var(--line)] bg-[var(--bg)] p-3.5">
+            <div className="text-[11px] font-medium text-[var(--ink-3)]">Human Resolved</div>
+            <div className="mt-1 font-mono-num text-xl font-bold text-[var(--ink)]">
+              {analytics.humanResolvedCount}
+            </div>
+          </div>
+          <div className="rounded-lg border border-[var(--line)] bg-[var(--bg)] p-3.5">
+            <div className="flex items-center gap-1.5 text-[11px] font-medium text-[var(--ink-3)]">
+              <UserCheck className="h-3.5 w-3.5" style={{ color: '#d97706' }} />
+              Pending AI Approval
+            </div>
+            <div className="mt-1 font-mono-num text-xl font-bold text-[var(--ink)]">
+              {analytics.aiPendingApprovalCount}
+            </div>
+          </div>
+          <div className="rounded-lg border border-[var(--line)] bg-[var(--bg)] p-3.5">
+            <div className="flex items-center gap-1.5 text-[11px] font-medium text-[var(--ink-3)]">
+              <GitMerge className="h-3.5 w-3.5 text-[var(--ink-2)]" />
+              Merged Duplicate Cases
+            </div>
+            <div className="mt-1 font-mono-num text-xl font-bold text-[var(--ink)]">
+              {analytics.mergedCasesCount}
+            </div>
+          </div>
+        </div>
+
+        <div className="mt-4 space-y-2.5">
+          {analytics.byAiTier.map((tier) => {
+            const pct = analytics.total > 0 ? Math.round((tier.count / analytics.total) * 100) : 0;
+            return (
+              <div key={tier.key} className="space-y-1">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="font-medium text-[var(--ink-2)]">{tier.name}</span>
+                  <span className="font-mono-num text-[var(--ink-3)]">
+                    {tier.count} ({pct}%)
+                  </span>
+                </div>
+                <div className="h-2 w-full overflow-hidden rounded-full bg-[var(--surface-2)]">
+                  <div
+                    className="h-full rounded-full transition-all"
+                    style={{ width: `${pct}%`, backgroundColor: tier.color }}
+                  />
+                </div>
+              </div>
+            );
+          })}
         </div>
       </div>
 

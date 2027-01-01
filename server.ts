@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { GoogleGenAI } from '@google/genai';
 import express, { type NextFunction, type Request, type Response } from 'express';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -73,15 +74,35 @@ interface StoredCredential {
   createdAt: string;
 }
 
+interface UserAuthCredential {
+  agentId: string;
+  username: string;
+  email: string;
+  salt: string;
+  hash: string;
+  mustChangePassword: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+interface AuthSessionRecord {
+  agentId: string;
+  createdAt: number;
+  expiresAt: number;
+  userAgent?: string;
+}
+
 interface DiskStore {
   workspace: GenericRecord | null;
   collections: Record<string, Record<string, unknown>>;
   activityLog: ApiLogEntry[];
   adminCredential?: StoredCredential | null;
+  authUsers?: Record<string, UserAuthCredential>;
+  authSessions?: Record<string, AuthSessionRecord>;
   savedAt: string;
 }
 
-const VALID_ROLES = ['Admin', 'Support Lead', 'Senior Agent', 'Agent', 'Viewer'] as const;
+const VALID_ROLES = ['Super Admin', 'Admin', 'Support Lead', 'Senior Agent', 'Agent', 'Viewer'] as const;
 const VALID_ROUTING = ['round_robin', 'load_balanced', 'skill_based', 'manual'] as const;
 const ALL_PERMISSION_KEYS = [
   'viewTickets',
@@ -117,7 +138,10 @@ let workspaceSnapshot: GenericRecord | null = null;
 const collections = new Map<string, Map<string, unknown>>();
 let activityLog: ApiLogEntry[] = [];
 let adminCredential: StoredCredential | null = null;
-const adminSessions = new Map<string, { createdAt: number; expiresAt: number }>();
+const authUsers = new Map<string, UserAuthCredential>(); // keyed by agentId
+const authSessions = new Map<string, AuthSessionRecord>(); // keyed by sha256(token)
+const adminSessions = new Map<string, { createdAt: number; expiresAt: number; agentId?: string }>();
+const loginAttemptBuckets = new Map<string, { count: number; resetAt: number }>();
 let persistTimer: NodeJS.Timeout | null = null;
 
 function isSafeKey(key: unknown): key is string {
@@ -219,6 +243,36 @@ function loadStoreFromDisk(): void {
     ) {
       adminCredential = parsed.adminCredential;
     }
+    if (parsed.authUsers && typeof parsed.authUsers === 'object') {
+      for (const [k, v] of Object.entries(parsed.authUsers)) {
+        if (
+          isSafeKey(k) &&
+          v &&
+          typeof v === 'object' &&
+          typeof v.agentId === 'string' &&
+          typeof v.email === 'string' &&
+          typeof v.salt === 'string' &&
+          typeof v.hash === 'string'
+        ) {
+          authUsers.set(k, v);
+        }
+      }
+    }
+    if (parsed.authSessions && typeof parsed.authSessions === 'object') {
+      const nowMs = Date.now();
+      for (const [tokenHash, rec] of Object.entries(parsed.authSessions)) {
+        if (
+          isSafeKey(tokenHash) &&
+          rec &&
+          typeof rec === 'object' &&
+          typeof rec.agentId === 'string' &&
+          typeof rec.expiresAt === 'number' &&
+          rec.expiresAt > nowMs
+        ) {
+          authSessions.set(tokenHash, rec);
+        }
+      }
+    }
   } catch (err) {
     console.warn('Could not load persisted store; starting fresh:', (err as Error).message);
   }
@@ -238,11 +292,18 @@ function writeStoreToDiskNow(): void {
       serializedCollections[colName] = Object.fromEntries(map.entries());
     }
 
+    const nowMs = Date.now();
+    for (const [k, v] of authSessions.entries()) {
+      if (v.expiresAt <= nowMs) authSessions.delete(k);
+    }
+
     const payload: DiskStore = {
       workspace: workspaceSnapshot,
       collections: serializedCollections,
       activityLog: activityLog.slice(0, 200),
       adminCredential,
+      authUsers: Object.fromEntries(authUsers.entries()),
+      authSessions: Object.fromEntries(authSessions.entries()),
       savedAt: new Date().toISOString(),
     };
     fs.writeFileSync(tmpPath, JSON.stringify(payload), 'utf8');
@@ -329,37 +390,414 @@ function getBearerToken(req: Request): string {
   return header.slice(7).trim();
 }
 
+function hashToken(token: string): string {
+  return crypto.createHash('sha256').update(token).digest('hex');
+}
+
+function verifyPasswordHash(password: string, cred: { salt: string; hash: string }): boolean {
+  try {
+    const candidate = hashPasscode(password, cred.salt).hash;
+    const a = Buffer.from(candidate, 'hex');
+    const b = Buffer.from(cred.hash, 'hex');
+    if (a.length !== b.length) return false;
+    return crypto.timingSafeEqual(a, b);
+  } catch {
+    return false;
+  }
+}
+
+function validateNewPassword(password: string): string | null {
+  if (typeof password !== 'string' || password.length < 8) {
+    return 'Password must be at least 8 characters long.';
+  }
+  if (password.length > 128) {
+    return 'Password must be 128 characters or fewer.';
+  }
+  const enforceStrong = (workspaceSnapshot?.security as GenericRecord | undefined)?.enforceStrongPasswords !== false;
+  if (enforceStrong) {
+    if (!/[A-Za-z]/.test(password) || !/\d/.test(password)) {
+      return 'Password must contain at least one letter and one number.';
+    }
+  }
+  return null;
+}
+
+function getClientIp(req: Request): string {
+  const fwd = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+  return fwd || req.socket.remoteAddress || 'unknown';
+}
+
+function checkRateLimit(bucketKey: string, maxAttempts: number, windowMs: number): { allowed: boolean; retryAfterSecs: number } {
+  const nowMs = Date.now();
+  const entry = loginAttemptBuckets.get(bucketKey);
+  if (!entry || nowMs > entry.resetAt) {
+    return { allowed: true, retryAfterSecs: 0 };
+  }
+  if (entry.count >= maxAttempts) {
+    return { allowed: false, retryAfterSecs: Math.max(1, Math.ceil((entry.resetAt - nowMs) / 1000)) };
+  }
+  return { allowed: true, retryAfterSecs: 0 };
+}
+
+function recordFailedAttempt(bucketKey: string, windowMs: number): void {
+  const nowMs = Date.now();
+  const entry = loginAttemptBuckets.get(bucketKey);
+  if (!entry || nowMs > entry.resetAt) {
+    loginAttemptBuckets.set(bucketKey, { count: 1, resetAt: nowMs + windowMs });
+    return;
+  }
+  entry.count += 1;
+}
+
+function clearRateLimit(bucketKey: string): void {
+  loginAttemptBuckets.delete(bucketKey);
+}
+
+function createAuthSession(agentId: string, req: Request): { token: string; expiresAt: number } {
+  const token = crypto.randomBytes(32).toString('hex');
+  const tokenHash = hashToken(token);
+  const timeoutMins = Number((workspaceSnapshot?.security as GenericRecord | undefined)?.sessionTimeoutMins) || 480;
+  const expiresAt = Date.now() + Math.max(15, Math.min(1440, timeoutMins)) * 60000;
+  authSessions.set(tokenHash, {
+    agentId,
+    createdAt: Date.now(),
+    expiresAt,
+    userAgent: cleanString(req.headers['user-agent'], 180) || undefined,
+  });
+  schedulePersist();
+  return { token, expiresAt };
+}
+
+function revokeSessionsForAgent(agentId: string, exceptTokenHash?: string): void {
+  let changed = false;
+  for (const [k, v] of authSessions.entries()) {
+    if (v.agentId === agentId && k !== exceptTokenHash) {
+      authSessions.delete(k);
+      changed = true;
+    }
+  }
+  for (const [k, v] of adminSessions.entries()) {
+    if (v.agentId === agentId) {
+      adminSessions.delete(k);
+    }
+  }
+  if (changed) schedulePersist();
+}
+
+function agentHasActiveSession(agentId: string): boolean {
+  const nowMs = Date.now();
+  for (const v of authSessions.values()) {
+    if (v.agentId === agentId && v.expiresAt > nowMs) return true;
+  }
+  return false;
+}
+
+function normalizeUsername(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  return raw.trim().toLowerCase().replace(/\s+/g, '');
+}
+
+function isValidUsername(username: string): boolean {
+  return /^[a-z0-9._-]{3,48}$/.test(username);
+}
+
+function isSuperAdminAgent(agent: GenericRecord | null): boolean {
+  return Boolean(agent && agent.active !== false && String(agent.role || '') === 'Super Admin');
+}
+
+function syncEnvSuperAdmin(): void {
+  const envUser = normalizeUsername(process.env.SUPER_ADMIN_USERNAME);
+  const envPass = typeof process.env.SUPER_ADMIN_PASSWORD === 'string' ? process.env.SUPER_ADMIN_PASSWORD : '';
+  if (!envUser || !envPass) return;
+  if (!isValidUsername(envUser)) {
+    console.warn('SUPER_ADMIN_USERNAME is invalid (use 3-48 chars: a-z, 0-9, ., _, -). Skipping sync.');
+    return;
+  }
+  const envEmailRaw = cleanString(process.env.SUPER_ADMIN_EMAIL, 180).toLowerCase();
+  const envEmail = isValidEmail(envEmailRaw) ? envEmailRaw : `${envUser}@work.jelvan.pro`;
+  const envName = cleanString(process.env.SUPER_ADMIN_NAME, 100) || 'Super Admin';
+  const nowIso = new Date().toISOString();
+
+  let superAgent: GenericRecord | undefined;
+  if (!workspaceSnapshot || !Array.isArray(workspaceSnapshot.agents) || workspaceSnapshot.agents.length === 0) {
+    superAgent = {
+      id: 'ag_super_admin',
+      username: envUser,
+      name: envName,
+      email: envEmail,
+      role: 'Super Admin',
+      departmentIds: ['dep_support'],
+      presence: 'Offline',
+      hourlyRate: 0,
+      active: true,
+      maxConcurrentTickets: 50,
+      skills: [],
+      shiftLabel: 'Executive',
+      lastActiveAt: nowIso,
+    };
+    workspaceSnapshot = createCleanProductionWorkspace(superAgent);
+  } else {
+    const agents = getArray('agents');
+    superAgent = agents.find(
+      (a) =>
+        String(a.id) === 'ag_super_admin' ||
+        normalizeUsername(a.username) === envUser ||
+        (String(a.role) === 'Super Admin' && String(a.email || '').toLowerCase() === envEmail)
+    );
+    if (superAgent) {
+      superAgent.username = envUser;
+      superAgent.email = envEmail;
+      superAgent.name = envName;
+      superAgent.role = 'Super Admin';
+      superAgent.active = true;
+    } else {
+      const validDepts = getArray('departments').map((d) => String(d.id));
+      superAgent = {
+        id: 'ag_super_admin',
+        username: envUser,
+        name: envName,
+        email: envEmail,
+        role: 'Super Admin',
+        departmentIds: validDepts.slice(0, 1),
+        presence: 'Offline',
+        hourlyRate: 0,
+        active: true,
+        maxConcurrentTickets: 50,
+        skills: [],
+        shiftLabel: 'Executive',
+        lastActiveAt: nowIso,
+      };
+      agents.unshift(superAgent);
+    }
+    setArray('agents', agents);
+  }
+
+  const existingCred = authUsers.get(String(superAgent.id));
+  const passwordChanged = !existingCred || !verifyPasswordHash(envPass, existingCred);
+  if (!existingCred || passwordChanged || existingCred.username !== envUser || existingCred.email !== envEmail) {
+    const { salt, hash } = hashPasscode(envPass);
+    authUsers.set(String(superAgent.id), {
+      agentId: String(superAgent.id),
+      username: envUser,
+      email: envEmail,
+      salt,
+      hash,
+      mustChangePassword: false,
+      createdAt: existingCred?.createdAt || nowIso,
+      updatedAt: nowIso,
+    });
+    writeStoreToDiskNow();
+  }
+}
+
+function buildDefaultRolePermissions(): GenericRecord {
+  const build = (allowed: string[]) => {
+    const out: Record<string, boolean> = {};
+    for (const key of ALL_PERMISSION_KEYS) out[key] = allowed.includes(key);
+    return out;
+  };
+  return {
+    'Super Admin': build([...ALL_PERMISSION_KEYS]),
+    Admin: build([...ALL_PERMISSION_KEYS]),
+    'Support Lead': build([
+      'viewTickets', 'createTickets', 'replyTickets', 'assignTickets', 'mergeTickets',
+      'bulkEditTickets', 'deleteTickets', 'viewCustomers', 'manageCustomers',
+      'viewAccounts', 'manageAccounts', 'viewKb', 'manageKb', 'viewReports',
+      'exportData', 'manageSla', 'manageAutomations',
+    ]),
+    'Senior Agent': build([
+      'viewTickets', 'createTickets', 'replyTickets', 'assignTickets', 'mergeTickets',
+      'viewCustomers', 'manageCustomers', 'viewAccounts', 'viewKb', 'manageKb', 'viewReports',
+    ]),
+    Agent: build(['viewTickets', 'createTickets', 'replyTickets', 'viewCustomers', 'viewAccounts', 'viewKb']),
+    Viewer: build(['viewTickets', 'viewCustomers', 'viewAccounts', 'viewKb', 'viewReports']),
+  };
+}
+
+function createCleanProductionWorkspace(adminAgent: GenericRecord): GenericRecord {
+  const domain = String(adminAgent.email || '').split('@')[1] || '';
+  return {
+    currentAgentId: String(adminAgent.id),
+    dark: false,
+    accent: 'mono',
+    density: 'comfortable',
+    language: 'English',
+    sound: {
+      master: true,
+      volume: 0.4,
+      newTicket: true,
+      reply: true,
+      slaAlert: true,
+      uiClick: false,
+    },
+    channels: {
+      emailSupportAddress: domain ? `support@${domain}` : '',
+      emailAutoReply: false,
+      webFormTitle: 'Submit a Support Request',
+      webFormEnabled: true,
+      chatWidgetGreeting: 'Hi there! How can our support team help today?',
+      chatWidgetEnabled: true,
+      phoneNumber: '',
+      phoneEnabled: false,
+      socialHandle: '',
+      socialEnabled: false,
+      whatsappEnabled: false,
+      whatsappNumber: '',
+      whatsappBusinessId: '',
+      messengerEnabled: false,
+      messengerPageName: '',
+      messengerPageId: '',
+      instagramEnabled: false,
+      instagramHandle: '',
+      instagramAccountId: '',
+    },
+    departments: [
+      {
+        id: 'dep_support',
+        name: 'General Support',
+        email: domain ? `support@${domain}` : String(adminAgent.email || ''),
+        description: 'Primary customer support queue.',
+        leadId: String(adminAgent.id),
+      },
+    ],
+    teams: [],
+    agents: [adminAgent],
+    accounts: [],
+    customers: [],
+    tickets: [],
+    articles: [],
+    tasks: [],
+    calls: [],
+    events: [],
+    slaPolicies: [
+      {
+        id: 'sla_std',
+        name: 'Standard SLA',
+        description: 'Default response and resolution targets for all incoming tickets.',
+        active: true,
+        businessHoursOnly: false,
+        escalateOnBreach: true,
+        targets: {
+          Urgent: { firstResponseMins: 30, nextResponseMins: 60, resolutionMins: 240 },
+          High: { firstResponseMins: 120, nextResponseMins: 240, resolutionMins: 720 },
+          Normal: { firstResponseMins: 240, nextResponseMins: 480, resolutionMins: 1440 },
+          Low: { firstResponseMins: 480, nextResponseMins: 960, resolutionMins: 2880 },
+        },
+      },
+    ],
+    automations: [],
+    macros: [],
+    blueprint: [
+      { id: 'bp_1', from: 'Open', to: 'In Progress', label: 'Start Work', requireReason: false },
+      { id: 'bp_2', from: 'In Progress', to: 'On Hold', label: 'Put On Hold', requireReason: true, reasonPrompt: 'Why is this ticket on hold?' },
+      { id: 'bp_3', from: 'In Progress', to: 'Escalated', label: 'Escalate', requireReason: true, reasonPrompt: 'Provide escalation context.' },
+      { id: 'bp_4', from: 'In Progress', to: 'Resolved', label: 'Resolve', requireReason: false },
+      { id: 'bp_5', from: 'On Hold', to: 'In Progress', label: 'Resume', requireReason: false },
+      { id: 'bp_6', from: 'Resolved', to: 'Closed', label: 'Close', requireReason: false },
+      { id: 'bp_7', from: 'Resolved', to: 'Open', label: 'Reopen', requireReason: true, reasonPrompt: 'Why is this ticket being reopened?' },
+    ],
+    savedViews: [],
+    notifications: [],
+    webhooks: [],
+    rolePermissions: buildDefaultRolePermissions(),
+    shifts: [],
+    security: {
+      sessionTimeoutMins: 480,
+      requireMfaForAdmins: true,
+      enforceStrongPasswords: true,
+      allowedEmailDomains: domain,
+      publicPortalEnabled: true,
+      autoAssignStrategy: 'load_balanced',
+      defaultMaxConcurrentTickets: 12,
+      dataRetentionDays: 365,
+      auditLoggingEnabled: true,
+      allowAgentExport: false,
+    },
+    adminAudit: [],
+    aiSettings: {
+      enabled: false,
+      mode: 'manual',
+      enabledChannels: ['Chat', 'Email', 'WhatsApp', 'Messenger', 'Instagram', 'Web'],
+      autoResolveTier1: true,
+      minConfidenceTier1: 0.8,
+      autoCreateTier2Ticket: true,
+      autoMergeEnabled: true,
+      mergeSimilarityThreshold: 0.84,
+      autoVectorizeKb: true,
+      autoVectorizeTickets: true,
+    },
+    internalLogs: [],
+    vectorIndex: [],
+    nextTicketNumber: 1001,
+  };
+}
+
 function isValidAdminSession(req: Request): { valid: boolean; expiresAt?: number } {
   const token = getBearerToken(req);
   if (!token) return { valid: false };
-  const session = adminSessions.get(token);
-  if (!session) return { valid: false };
-  if (Date.now() > session.expiresAt) {
-    adminSessions.delete(token);
-    return { valid: false };
+  const adminSess = adminSessions.get(token);
+  if (adminSess) {
+    if (Date.now() > adminSess.expiresAt) {
+      adminSessions.delete(token);
+      return { valid: false };
+    }
+    return { valid: true, expiresAt: adminSess.expiresAt };
   }
-  return { valid: true, expiresAt: session.expiresAt };
+  // Also accept an admin-elevated flag via header? No — strictly separate token in adminSessions
+  const extraToken = cleanString(req.header('x-admin-token'), 200);
+  if (extraToken) {
+    const elevated = adminSessions.get(extraToken);
+    if (elevated) {
+      if (Date.now() > elevated.expiresAt) {
+        adminSessions.delete(extraToken);
+        return { valid: false };
+      }
+      return { valid: true, expiresAt: elevated.expiresAt };
+    }
+  }
+  return { valid: false };
+}
+
+function getAuthenticatedSession(req: Request): { tokenHash: string; session: AuthSessionRecord; agent: GenericRecord } | null {
+  const token = getBearerToken(req);
+  if (!token) return null;
+  const tokenHash = hashToken(token);
+  const session = authSessions.get(tokenHash);
+  if (!session) return null;
+  if (Date.now() > session.expiresAt) {
+    authSessions.delete(tokenHash);
+    schedulePersist();
+    return null;
+  }
+  const agents = getArray('agents');
+  const agent = agents.find((a) => String(a.id) === session.agentId);
+  if (!agent || agent.active === false) {
+    authSessions.delete(tokenHash);
+    schedulePersist();
+    return null;
+  }
+  return { tokenHash, session, agent };
 }
 
 function getCallerAgent(req: Request): GenericRecord | null {
-  const agents = getArray('agents');
-  if (!agents.length) return null;
-  const requestedId = cleanString(req.header('x-agent-id'), 120);
-  if (requestedId) {
-    return agents.find((a) => String(a.id) === requestedId) || null;
+  const verified = getAuthenticatedSession(req);
+  return verified ? verified.agent : null;
+}
+
+function requireAuth(req: Request, res: Response): GenericRecord | null {
+  const agent = getCallerAgent(req);
+  if (!agent) {
+    res.status(401).json({ error: 'Authentication required. Please sign in.' });
+    return null;
   }
-  // Default to workspace currentAgentId only when header is omitted by trusted local CLI checks
-  const fallbackId = cleanString(workspaceSnapshot?.currentAgentId, 120);
-  if (fallbackId) {
-    return agents.find((a) => String(a.id) === fallbackId) || null;
-  }
-  return agents.find((a) => a.role === 'Admin' && a.active !== false) || null;
+  return agent;
 }
 
 function serverAgentHasPermission(agent: GenericRecord | null, perm: string): boolean {
   if (!agent) return false;
   if (agent.active === false) return false;
   const role = String(agent.role || 'Viewer');
+  if (role === 'Super Admin') return true;
   if (role === 'Admin' && ['manageRbac', 'manageAgents', 'manageSecurity', 'manageWorkforce', 'manageBackups'].includes(perm)) {
     return true;
   }
@@ -392,8 +830,12 @@ function serverAgentHasPermission(agent: GenericRecord | null, perm: string): bo
 function requirePermission(req: Request, res: Response, permission: string, requireAdminLock = false): GenericRecord | null {
   if (!ensureWorkspaceInitialized(res)) return null;
   const agent = getCallerAgent(req);
-  if (!agent || agent.active === false) {
-    res.status(403).json({ error: 'Active agent account required for this action.' });
+  if (!agent) {
+    res.status(401).json({ error: 'Authentication required. Please sign in.' });
+    return null;
+  }
+  if (agent.active === false) {
+    res.status(403).json({ error: 'Your account has been suspended.' });
     return null;
   }
   if (!serverAgentHasPermission(agent, permission)) {
@@ -401,7 +843,7 @@ function requirePermission(req: Request, res: Response, permission: string, requ
     return null;
   }
   if (requireAdminLock && isAdminLockActive() && !isValidAdminSession(req).valid) {
-    res.status(401).json({ error: 'Admin unlock session required. Please unlock with your Admin passcode.' });
+    res.status(401).json({ error: 'Admin passcode unlock required. Please unlock with your Admin passcode in Security settings.' });
     return null;
   }
   return agent;
@@ -629,6 +1071,17 @@ function createServerTicket(ws: GenericRecord, input: GenericRecord, sourceLabel
   });
   setArray('automations', updatedAutomations);
 
+  const validArticleIds = new Set(getArray('articles').map((a) => String(a.id)));
+  const relatedArticleIds = Array.isArray(input.relatedArticleIds)
+    ? Array.from(
+        new Set(
+          input.relatedArticleIds
+            .map((id) => cleanString(id, 100))
+            .filter((id) => validArticleIds.has(id))
+        )
+      ).slice(0, 12)
+    : [];
+
   const customer = customers.find((c) => c.id === customerId);
   const ticket: GenericRecord = {
     id: makeId('tk'),
@@ -644,6 +1097,7 @@ function createServerTicket(ws: GenericRecord, input: GenericRecord, sourceLabel
     classification,
     assigneeId,
     tags,
+    relatedArticleIds,
     followers: [],
     createdAt: nowIso,
     updatedAt: nowIso,
@@ -892,14 +1346,945 @@ function routeInboundOmnichannelMessage(
   return { ticket: createdTicket, created: true };
 }
 
+// ---- Server-Side Gemini AI Automation, Tiering & Vector Engine ----
+const DEFAULT_AI_SETTINGS_SERVER: GenericRecord = {
+  enabled: false,
+  mode: 'manual',
+  enabledChannels: ['Chat', 'Email', 'WhatsApp', 'Messenger', 'Instagram', 'Web'],
+  autoResolveTier1: true,
+  minConfidenceTier1: 0.8,
+  autoCreateTier2Ticket: true,
+  autoMergeEnabled: true,
+  mergeSimilarityThreshold: 0.84,
+  autoVectorizeKb: true,
+  autoVectorizeTickets: true,
+};
+
+const VALID_AI_TIERS = ['Tier 1', 'Tier 2', 'Tier 3'] as const;
+
+let cachedAiClient: GoogleGenAI | null = null;
+let cachedAiKey = '';
+
+function getAiClient(): GoogleGenAI {
+  const apiKey = (process.env.GEMINI_API_KEY || '').trim();
+  if (!apiKey) {
+    const err = new Error(
+      'GEMINI_API_KEY is not configured on the server. Add it in Settings → Secrets to enable AI automation.'
+    ) as Error & { status?: number };
+    err.status = 503;
+    throw err;
+  }
+  if (!cachedAiClient || cachedAiKey !== apiKey) {
+    cachedAiClient = new GoogleGenAI({
+      apiKey,
+      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+    });
+    cachedAiKey = apiKey;
+  }
+  return cachedAiClient;
+}
+
+function getAiSettings(ws: GenericRecord | null): GenericRecord {
+  const stored =
+    ws && ws.aiSettings && typeof ws.aiSettings === 'object' && !Array.isArray(ws.aiSettings)
+      ? (ws.aiSettings as GenericRecord)
+      : {};
+  return {
+    ...DEFAULT_AI_SETTINGS_SERVER,
+    ...stored,
+    enabledChannels: Array.isArray(stored.enabledChannels)
+      ? stored.enabledChannels.filter((c) => VALID_CHANNELS.includes(String(c) as (typeof VALID_CHANNELS)[number]))
+      : [...(DEFAULT_AI_SETTINGS_SERVER.enabledChannels as string[])],
+  };
+}
+
+function isAiActiveForChannel(ws: GenericRecord | null, channel: string): boolean {
+  const settings = getAiSettings(ws);
+  if (!settings.enabled || settings.mode !== 'ai_powered') return false;
+  const channels = Array.isArray(settings.enabledChannels) ? settings.enabledChannels.map(String) : [];
+  return channels.includes(channel);
+}
+
+function appendInternalLog(
+  ticketId: string,
+  entry: {
+    actorType: 'ai' | 'agent' | 'system';
+    actorId?: string;
+    actorName: string;
+    action: string;
+    details: string;
+    tier?: string;
+    confidence?: number;
+    similarityScore?: number;
+    matchedArticleIds?: string[];
+    relatedTicketIds?: string[];
+  }
+): GenericRecord | null {
+  if (!workspaceSnapshot) return null;
+  const nowIso = new Date().toISOString();
+  const logEntry: GenericRecord = {
+    id: makeId('ilog'),
+    ticketId,
+    actorType: entry.actorType,
+    actorId: entry.actorId,
+    actorName: entry.actorName,
+    action: cleanString(entry.action, 200),
+    details: cleanString(entry.details, 2000),
+    tier: entry.tier && VALID_AI_TIERS.includes(entry.tier as (typeof VALID_AI_TIERS)[number]) ? entry.tier : undefined,
+    confidence: typeof entry.confidence === 'number' ? Number(entry.confidence.toFixed(3)) : undefined,
+    similarityScore: typeof entry.similarityScore === 'number' ? Number(entry.similarityScore.toFixed(3)) : undefined,
+    matchedArticleIds: entry.matchedArticleIds?.slice(0, 10),
+    relatedTicketIds: entry.relatedTicketIds?.slice(0, 10),
+    timestamp: nowIso,
+  };
+  const globalLogs = getArray('internalLogs');
+  globalLogs.unshift(logEntry);
+  setArray('internalLogs', globalLogs.slice(0, 400));
+
+  const tickets = getArray('tickets');
+  const idx = tickets.findIndex((t) => t.id === ticketId);
+  if (idx >= 0) {
+    const existing = Array.isArray(tickets[idx].internalLogs) ? (tickets[idx].internalLogs as GenericRecord[]) : [];
+    tickets[idx] = {
+      ...tickets[idx],
+      internalLogs: [logEntry, ...existing].slice(0, 150),
+    };
+    setArray('tickets', tickets);
+  }
+  schedulePersist();
+  return logEntry;
+}
+
+function cosineSimilarity(a: number[], b: number[]): number {
+  if (!a.length || !b.length || a.length !== b.length) return 0;
+  let dot = 0;
+  let magA = 0;
+  let magB = 0;
+  for (let i = 0; i < a.length; i++) {
+    const av = a[i];
+    const bv = b[i];
+    dot += av * bv;
+    magA += av * av;
+    magB += bv * bv;
+  }
+  const denom = Math.sqrt(magA) * Math.sqrt(magB);
+  if (!denom) return 0;
+  return Math.max(0, Math.min(1, dot / denom));
+}
+
+function buildKbVectorText(article: GenericRecord): string {
+  const tags = Array.isArray(article.tags) ? article.tags.join(', ') : '';
+  return cleanString(
+    `Knowledge Article: ${String(article.title || '')}\nCategory: ${String(article.category || '')}\nTags: ${tags}\nSummary: ${String(article.summary || '')}\nContent: ${String(article.body || '')}`,
+    3500
+  );
+}
+
+function buildTicketVectorText(ticket: GenericRecord, customer?: GenericRecord): string {
+  const msgs = Array.isArray(ticket.messages) ? (ticket.messages as GenericRecord[]) : [];
+  const snippet = msgs
+    .filter((m) => m.authorType !== 'system')
+    .slice(-6)
+    .map((m) => `${String(m.authorType || '')}: ${String(m.body || '').slice(0, 350)}`)
+    .join('\n');
+  const tags = Array.isArray(ticket.tags) ? ticket.tags.join(', ') : '';
+  return cleanString(
+    `Ticket #${String(ticket.ticketNumber || '')} [${String(ticket.channel || '')}] Customer: ${String(customer?.name || ticket.customerId || '')}\nSubject: ${String(ticket.subject || '')}\nTags: ${tags}\nDescription: ${String(ticket.description || '')}\nConversation:\n${snippet}`,
+    3500
+  );
+}
+
+async function embedTextsBatch(texts: string[]): Promise<number[][]> {
+  if (!texts.length) return [];
+  const ai = getAiClient();
+  const vectors: number[][] = [];
+  const batchSize = 20;
+  for (let i = 0; i < texts.length; i += batchSize) {
+    const chunk = texts.slice(i, i + batchSize);
+    const result = await ai.models.embedContent({
+      model: 'gemini-embedding-2',
+      contents: chunk,
+    });
+    const embeddings = result.embeddings || [];
+    if (embeddings.length !== chunk.length) {
+      throw new Error(`Embedding response mismatch: expected ${chunk.length}, got ${embeddings.length}`);
+    }
+    for (const emb of embeddings) {
+      if (!emb?.values || !Array.isArray(emb.values) || emb.values.length === 0) {
+        throw new Error('Gemini returned an empty embedding vector');
+      }
+      vectors.push(emb.values.map(Number));
+    }
+  }
+  return vectors;
+}
+
+async function vectorizeWorkspace(ws: GenericRecord): Promise<{
+  kbCount: number;
+  ticketCount: number;
+  totalVectors: number;
+  lastVectorizedAt: string;
+}> {
+  const settings = getAiSettings(ws);
+  const articles = getArray('articles').filter((a) => a.status !== 'Archived');
+  const tickets = getArray('tickets').filter((t) => !t.deleted);
+  const customers = getArray('customers');
+  const nowIso = new Date().toISOString();
+  const nextIndex: GenericRecord[] = [];
+  let kbCount = 0;
+  let ticketCount = 0;
+
+  if (settings.autoVectorizeKb !== false && articles.length > 0) {
+    const texts = articles.map(buildKbVectorText);
+    const embeddings = await embedTextsBatch(texts);
+    for (let i = 0; i < articles.length; i++) {
+      nextIndex.push({
+        id: `vec_kb_${String(articles[i].id)}`,
+        kind: 'kb',
+        refId: String(articles[i].id),
+        title: String(articles[i].title || ''),
+        text: texts[i].slice(0, 500),
+        embedding: embeddings[i],
+        updatedAt: nowIso,
+      });
+      kbCount++;
+    }
+  }
+
+  if (settings.autoVectorizeTickets !== false && tickets.length > 0) {
+    const texts = tickets.map((t) => {
+      const cust = customers.find((c) => c.id === t.customerId);
+      return buildTicketVectorText(t, cust);
+    });
+    const embeddings = await embedTextsBatch(texts);
+    for (let i = 0; i < tickets.length; i++) {
+      nextIndex.push({
+        id: `vec_tk_${String(tickets[i].id)}`,
+        kind: 'ticket',
+        refId: String(tickets[i].id),
+        customerId: String(tickets[i].customerId || ''),
+        title: `#${String(tickets[i].ticketNumber || '')} ${String(tickets[i].subject || '')}`,
+        text: texts[i].slice(0, 500),
+        embedding: embeddings[i],
+        updatedAt: nowIso,
+      });
+      ticketCount++;
+    }
+  }
+
+  setArray('vectorIndex', nextIndex);
+  const updatedSettings = {
+    ...settings,
+    lastVectorizedAt: nowIso,
+  };
+  ws.aiSettings = updatedSettings;
+  schedulePersist();
+  return {
+    kbCount,
+    ticketCount,
+    totalVectors: nextIndex.length,
+    lastVectorizedAt: nowIso,
+  };
+}
+
+function getRankedVectorMatches(
+  queryEmbedding: number[],
+  kind: 'kb' | 'ticket',
+  options: { excludeRefId?: string; customerId?: string; topK?: number } = {}
+): Array<{ refId: string; score: number; customerId?: string; title?: string }> {
+  const index = getArray('vectorIndex');
+  const topK = options.topK ?? 5;
+  return index
+    .filter((v) => v.kind === kind && Array.isArray(v.embedding) && v.refId !== options.excludeRefId)
+    .filter((v) => (!options.customerId ? true : v.customerId === options.customerId))
+    .map((v) => ({
+      refId: String(v.refId),
+      score: cosineSimilarity(queryEmbedding, v.embedding as number[]),
+      customerId: v.customerId ? String(v.customerId) : undefined,
+      title: v.title ? String(v.title) : undefined,
+    }))
+    .sort((a, b) => b.score - a.score)
+    .slice(0, topK);
+}
+
+function mergeTicketsServer(
+  targetId: string,
+  sourceIds: string[],
+  actor: { actorType: 'ai' | 'agent' | 'system'; actorId?: string; actorName: string; reason?: string }
+): GenericRecord {
+  const tickets = getArray('tickets');
+  const targetIdx = tickets.findIndex((t) => t.id === targetId && !t.deleted);
+  if (targetIdx === -1) {
+    const err = new Error('Target ticket not found') as Error & { status?: number };
+    err.status = 404;
+    throw err;
+  }
+  const uniqueSources = Array.from(new Set(sourceIds.filter((id) => id && id !== targetId)));
+  const sourceTickets = uniqueSources
+    .map((id) => tickets.find((t) => t.id === id && !t.deleted))
+    .filter((t): t is GenericRecord => Boolean(t));
+  if (sourceTickets.length === 0) {
+    const err = new Error('No valid source tickets to merge') as Error & { status?: number };
+    err.status = 400;
+    throw err;
+  }
+  const nowIso = new Date().toISOString();
+  const target = tickets[targetIdx];
+  const mergedMessages = [...(Array.isArray(target.messages) ? (target.messages as GenericRecord[]) : [])];
+  const mergedHistory = [...(Array.isArray(target.history) ? (target.history as GenericRecord[]) : [])];
+  const mergedFromIds = Array.isArray(target.mergedFromTicketIds)
+    ? [...(target.mergedFromTicketIds as string[])]
+    : [];
+
+  for (const src of sourceTickets) {
+    const srcMsgs = Array.isArray(src.messages) ? (src.messages as GenericRecord[]) : [];
+    mergedMessages.push({
+      id: makeId('msg'),
+      authorType: 'system',
+      authorName: actor.actorName,
+      body: `Merged from #${String(src.ticketNumber)} (${String(src.subject)})${actor.reason ? ` — ${actor.reason}` : ''}`,
+      timestamp: nowIso,
+    });
+    for (const m of srcMsgs) {
+      mergedMessages.push({ ...m, id: String(m.id || makeId('msg')) });
+    }
+    mergedHistory.push({
+      id: makeId('hist'),
+      actor: actor.actorName,
+      action: `Merged #${String(src.ticketNumber)} into this ticket`,
+      timestamp: nowIso,
+    });
+    mergedFromIds.push(String(src.id));
+  }
+
+  const nextTickets = tickets.map((t) => {
+    if (t.id === targetId) {
+      return {
+        ...t,
+        updatedAt: nowIso,
+        messages: mergedMessages,
+        history: mergedHistory,
+        mergedFromTicketIds: Array.from(new Set(mergedFromIds)),
+      };
+    }
+    if (uniqueSources.includes(String(t.id))) {
+      const srcHist = Array.isArray(t.history) ? [...(t.history as GenericRecord[])] : [];
+      srcHist.push({
+        id: makeId('hist'),
+        actor: actor.actorName,
+        action: `Merged into #${String(target.ticketNumber)}`,
+        timestamp: nowIso,
+      });
+      return {
+        ...t,
+        status: 'Closed',
+        deleted: true,
+        mergedIntoId: targetId,
+        aiStatus: 'merged',
+        updatedAt: nowIso,
+        history: srcHist,
+      };
+    }
+    return t;
+  });
+  setArray('tickets', nextTickets);
+
+  appendInternalLog(targetId, {
+    actorType: actor.actorType,
+    actorId: actor.actorId,
+    actorName: actor.actorName,
+    action: `Merged ${sourceTickets.length} duplicate case${sourceTickets.length === 1 ? '' : 's'}`,
+    details: `Combined ${sourceTickets.map((s) => `#${String(s.ticketNumber)}`).join(', ')} into #${String(target.ticketNumber)}.${actor.reason ? ` Reason: ${actor.reason}` : ''}`,
+    relatedTicketIds: sourceTickets.map((s) => String(s.id)),
+  });
+  for (const src of sourceTickets) {
+    appendInternalLog(String(src.id), {
+      actorType: actor.actorType,
+      actorId: actor.actorId,
+      actorName: actor.actorName,
+      action: `Case merged into #${String(target.ticketNumber)}`,
+      details: actor.reason || 'Consolidated matching customer issue to prevent duplicate handling.',
+      relatedTicketIds: [targetId],
+    });
+  }
+
+  schedulePersist();
+  return getArray('tickets').find((t) => t.id === targetId) as GenericRecord;
+}
+
+function upsertTicketVector(ticket: GenericRecord, customer: GenericRecord | undefined, embedding: number[]): void {
+  const index = getArray('vectorIndex');
+  const vecId = `vec_tk_${String(ticket.id)}`;
+  const entry: GenericRecord = {
+    id: vecId,
+    kind: 'ticket',
+    refId: String(ticket.id),
+    customerId: String(ticket.customerId || ''),
+    title: `#${String(ticket.ticketNumber || '')} ${String(ticket.subject || '')}`,
+    text: buildTicketVectorText(ticket, customer).slice(0, 500),
+    embedding,
+    updatedAt: new Date().toISOString(),
+  };
+  const existingIdx = index.findIndex((v) => v.id === vecId);
+  if (existingIdx >= 0) index[existingIdx] = entry;
+  else index.push(entry);
+  setArray('vectorIndex', index);
+}
+
+async function analyzeTicketWithGemini(
+  ws: GenericRecord,
+  ticketId: string,
+  options: { applyAutomation?: boolean; actorName?: string; actorId?: string } = {}
+): Promise<{
+  ticket: GenericRecord;
+  analysis: GenericRecord;
+  matchedArticles: GenericRecord[];
+  similarTickets: Array<{ ticket: GenericRecord; score: number; sameCustomer: boolean }>;
+  mergedIntoTicketId: string | null;
+}> {
+  const settings = getAiSettings(ws);
+  const tickets = getArray('tickets');
+  const tIdx = tickets.findIndex((t) => t.id === ticketId && !t.deleted);
+  if (tIdx === -1) {
+    const err = new Error('Ticket not found') as Error & { status?: number };
+    err.status = 404;
+    throw err;
+  }
+  const ticket = tickets[tIdx];
+  const customers = getArray('customers');
+  const customer = customers.find((c) => c.id === ticket.customerId);
+  const allArticles = getArray('articles').filter((a) => a.status === 'Published' || a.status === 'Review');
+
+  // 1. Vectorize current ticket with gemini-embedding-2
+  const ticketText = buildTicketVectorText(ticket, customer);
+  const [queryEmbedding] = await embedTextsBatch([ticketText]);
+  upsertTicketVector(ticket, customer, queryEmbedding);
+
+  // 2. Vector match KB articles (fall back to including published KB context if index not built yet)
+  const kbVectorMatches = getRankedVectorMatches(queryEmbedding, 'kb', { topK: 5 });
+  const rankedArticles: GenericRecord[] =
+    kbVectorMatches.length > 0
+      ? kbVectorMatches
+          .map((m) => allArticles.find((a) => a.id === m.refId))
+          .filter((a): a is GenericRecord => Boolean(a))
+      : allArticles.slice(0, 15);
+
+  // 3. Vector match similar tickets (same-customer open + general historical)
+  const sameCustMatches = getRankedVectorMatches(queryEmbedding, 'ticket', {
+    excludeRefId: ticketId,
+    customerId: String(ticket.customerId || ''),
+    topK: 4,
+  });
+  const globalMatches = getRankedVectorMatches(queryEmbedding, 'ticket', {
+    excludeRefId: ticketId,
+    topK: 6,
+  });
+  const combinedMap = new Map<string, { score: number; sameCustomer: boolean }>();
+  for (const m of sameCustMatches) {
+    combinedMap.set(m.refId, { score: m.score, sameCustomer: true });
+  }
+  for (const m of globalMatches) {
+    if (!combinedMap.has(m.refId)) {
+      combinedMap.set(m.refId, { score: m.score, sameCustomer: m.customerId === String(ticket.customerId || '') });
+    }
+  }
+  const similarTickets = Array.from(combinedMap.entries())
+    .map(([refId, meta]) => {
+      const found = tickets.find((t) => t.id === refId && !t.deleted);
+      return found ? { ticket: found, score: meta.score, sameCustomer: meta.sameCustomer } : null;
+    })
+    .filter((x): x is { ticket: GenericRecord; score: number; sameCustomer: boolean } => Boolean(x))
+    .sort((a, b) => b.score - a.score)
+    .slice(0, 5);
+
+  const openMergeCandidates = similarTickets.filter(
+    (s) => s.sameCustomer && s.ticket.status !== 'Closed' && s.ticket.status !== 'Resolved'
+  );
+  const topSimilarityScore = similarTickets[0]?.score ?? 0;
+
+  const getKbCode = (article: GenericRecord, idx?: number): string => {
+    const existing = cleanString(article.kbCode, 32);
+    if (existing) return existing.toUpperCase();
+    const m = String(article.id || '').match(/^kb_(\d+)$/i);
+    if (m) return `KB-${1000 + Number(m[1])}`;
+    if (typeof idx === 'number' && idx >= 0) return `KB-${1001 + idx}`;
+    const tail = String(article.id || '').replace(/[^a-z0-9]/gi, '').toUpperCase().slice(-4) || '0001';
+    return `KB-${tail}`;
+  };
+
+  // 4. Structured Gemini triage & KB-grounded response generation
+  const ai = getAiClient();
+  const kbContextText =
+    rankedArticles.length > 0
+      ? rankedArticles
+          .map(
+            (a, i) =>
+              `[${getKbCode(a, i)} | id=${String(a.id)}] ${String(a.title)} (${String(a.category || 'General')})\nSummary: ${String(a.summary || '')}\nBody: ${String(a.body || '').slice(0, 900)}`
+          )
+          .join('\n\n---\n\n')
+      : 'No Knowledge Base articles available.';
+
+  const historyContextText =
+    similarTickets.length > 0
+      ? similarTickets
+          .map(
+            (s) =>
+              `[Ticket ${String(s.ticket.id)} | #${String(s.ticket.ticketNumber)} | ${s.sameCustomer ? 'SAME CUSTOMER' : 'OTHER CUSTOMER'} | Status: ${String(s.ticket.status)} | Similarity: ${(s.score * 100).toFixed(1)}%]\nSubject: ${String(s.ticket.subject)}\nResolution/Last: ${String(s.ticket.resolutionNotes || s.ticket.description || '').slice(0, 350)}`
+          )
+          .join('\n\n')
+      : 'No similar past tickets found in vector index.';
+
+  const schema = {
+    type: 'object',
+    properties: {
+      tier: {
+        type: 'string',
+        enum: ['Tier 1', 'Tier 2', 'Tier 3'],
+        description:
+          'Tier 1 = purely AI resolvable routine issue clearly covered by KB. Tier 2 = needs human approval & ticket tracking before replying. Tier 3 = purely human handling (urgent outage, security, refund dispute, legal, VIP escalation, complex bug).',
+      },
+      confidence: {
+        type: 'number',
+        description: 'Confidence score between 0 and 1.',
+      },
+      summary: {
+        type: 'string',
+        description: 'Concise 1-2 sentence summary of the customer issue.',
+      },
+      recommendedResponse: {
+        type: 'string',
+        description: 'Helpful, accurate customer-facing reply grounded strictly in the provided KB articles.',
+      },
+      matchedArticleIds: {
+        type: 'array',
+        items: { type: 'string' },
+        description: 'IDs of the KB articles referenced.',
+      },
+      canAutoResolve: {
+        type: 'boolean',
+        description: 'True only if Tier 1 and safe for autonomous resolution.',
+      },
+      shouldAutoMerge: {
+        type: 'boolean',
+        description: 'True only if this is clearly the exact same ongoing issue from the SAME CUSTOMER as an open candidate ticket.',
+      },
+      mergeCandidateTicketId: {
+        type: 'string',
+        description: 'Ticket ID of the open same-customer ticket to merge into, or empty string.',
+      },
+      reasoning: {
+        type: 'string',
+        description: 'Brief internal reasoning explaining tier choice, KB grounding, and merge decision.',
+      },
+    },
+    required: [
+      'tier',
+      'confidence',
+      'summary',
+      'recommendedResponse',
+      'matchedArticleIds',
+      'canAutoResolve',
+      'shouldAutoMerge',
+      'mergeCandidateTicketId',
+      'reasoning',
+    ],
+  };
+
+  const interaction = await ai.interactions.create({
+    model: 'gemini-helium',
+    store: false,
+    system_instruction:
+      'You are an enterprise customer support AI triage engine for iDesk. Classify each ticket strictly into Tier 1 (purely AI resolvable using the provided KB), Tier 2 (requires human approval before sending and ticket tracking), or Tier 3 (purely human handling for complex/sensitive/escalated issues). Never invent policies not present in the KB. Only recommend auto-merge when a SAME CUSTOMER open ticket represents the exact same issue.',
+    input: `ANALYZE THIS SUPPORT TICKET:\n${ticketText}\n\nRELEVANT KNOWLEDGE BASE ARTICLES:\n${kbContextText}\n\nVECTOR-SIMILAR TICKET HISTORY:\n${historyContextText}`,
+    response_format: {
+      type: 'text',
+      mime_type: 'application/json',
+      schema,
+    },
+  });
+
+  const rawText = (interaction.output_text || '').trim();
+  if (!rawText) {
+    const err = new Error('Gemini returned an empty triage response.') as Error & { status?: number };
+    err.status = 502;
+    throw err;
+  }
+
+  let parsed: GenericRecord;
+  try {
+    parsed = JSON.parse(rawText) as GenericRecord;
+  } catch {
+    const err = new Error('Gemini returned invalid JSON for triage analysis.') as Error & { status?: number };
+    err.status = 502;
+    throw err;
+  }
+
+  const tier = VALID_AI_TIERS.includes(String(parsed.tier) as (typeof VALID_AI_TIERS)[number])
+    ? String(parsed.tier)
+    : 'Tier 2';
+  const confidence = Math.max(0, Math.min(1, Number(parsed.confidence) || 0.5));
+  const summary = cleanString(parsed.summary, 600);
+  const recommendedResponse = cleanString(parsed.recommendedResponse, 4000);
+  const reasoning = cleanString(parsed.reasoning, 1000);
+  const kbLookupMap = new Map<string, string>();
+  allArticles.forEach((a, i) => {
+    const canonicalId = String(a.id);
+    kbLookupMap.set(canonicalId.toLowerCase(), canonicalId);
+    kbLookupMap.set(getKbCode(a, i).toLowerCase(), canonicalId);
+  });
+  const matchedArticleIds = Array.isArray(parsed.matchedArticleIds)
+    ? Array.from(
+        new Set(
+          parsed.matchedArticleIds
+            .map((val) => kbLookupMap.get(String(val).trim().toLowerCase()) || '')
+            .filter(Boolean)
+        )
+      )
+    : [];
+  const validOpenMergeIds = new Set(openMergeCandidates.map((c) => String(c.ticket.id)));
+  const mergeCandidateTicketId =
+    parsed.mergeCandidateTicketId && validOpenMergeIds.has(String(parsed.mergeCandidateTicketId))
+      ? String(parsed.mergeCandidateTicketId)
+      : '';
+  const shouldAutoMerge = Boolean(parsed.shouldAutoMerge && mergeCandidateTicketId);
+  const canAutoResolve = Boolean(parsed.canAutoResolve && tier === 'Tier 1' && recommendedResponse);
+
+  const nowIso = new Date().toISOString();
+  const matchedArticles = allArticles.filter((a) => matchedArticleIds.includes(String(a.id)));
+
+  // Check auto-merge first when automation is enabled
+  const mergeThreshold = Number(settings.mergeSimilarityThreshold ?? 0.84);
+  const mergeCandidateObj = openMergeCandidates.find((c) => String(c.ticket.id) === mergeCandidateTicketId);
+  const autoMergeTrigger =
+    Boolean(options.applyAutomation) &&
+    Boolean(settings.autoMergeEnabled) &&
+    Boolean(mergeCandidateObj) &&
+    (mergeCandidateObj!.score >= mergeThreshold ||
+      (shouldAutoMerge && mergeCandidateObj!.score >= Math.max(0.68, mergeThreshold - 0.12)));
+
+  if (autoMergeTrigger && mergeCandidateObj) {
+    const mergedTarget = mergeTicketsServer(String(mergeCandidateObj.ticket.id), [ticketId], {
+      actorType: 'ai',
+      actorName: 'iDesk AI Assistant',
+      reason: `Auto-merged duplicate same-customer case (${(mergeCandidateObj.score * 100).toFixed(0)}% vector similarity). ${reasoning}`,
+    });
+    return {
+      ticket: mergedTarget,
+      analysis: {
+        tier,
+        confidence,
+        summary,
+        recommendedResponse,
+        matchedArticleIds,
+        canAutoResolve,
+        shouldAutoMerge: true,
+        mergeCandidateTicketId,
+        reasoning,
+      },
+      matchedArticles,
+      similarTickets,
+      mergedIntoTicketId: String(mergeCandidateObj.ticket.id),
+    };
+  }
+
+  // Update ticket with AI triage output & apply tier automation when requested
+  const freshTickets = getArray('tickets');
+  const freshIdx = freshTickets.findIndex((t) => t.id === ticketId);
+  if (freshIdx === -1) {
+    const err = new Error('Ticket disappeared during AI analysis') as Error & { status?: number };
+    err.status = 404;
+    throw err;
+  }
+  const current = freshTickets[freshIdx];
+  const tags = Array.isArray(current.tags) ? [...(current.tags as string[])] : [];
+  const addTag = (tag: string) => {
+    if (!tags.includes(tag)) tags.push(tag);
+  };
+  const messages = Array.isArray(current.messages) ? [...(current.messages as GenericRecord[])] : [];
+  const hist = Array.isArray(current.history) ? [...(current.history as GenericRecord[])] : [];
+
+  let nextStatus = String(current.status);
+  let aiStatus: string = 'analyzed';
+  let aiResolved = Boolean(current.aiResolved);
+  let aiResolvedAt = current.aiResolvedAt as string | undefined;
+  let aiPendingApproval = false;
+  let resolvedAt = current.resolvedAt as string | undefined;
+  let firstRespondedAt = current.firstRespondedAt as string | undefined;
+
+  const minConfT1 = Number(settings.minConfidenceTier1 ?? 0.8);
+  let logAction = `AI triaged as ${tier}`;
+
+  if (options.applyAutomation) {
+    if (tier === 'Tier 1' && settings.autoResolveTier1 && canAutoResolve && confidence >= minConfT1) {
+      messages.push({
+        id: makeId('msg'),
+        authorType: 'agent',
+        authorName: 'iDesk AI Assistant',
+        channel: current.channel,
+        body: recommendedResponse,
+        timestamp: nowIso,
+      });
+      nextStatus = 'Resolved';
+      aiStatus = 'auto_resolved';
+      aiResolved = true;
+      aiResolvedAt = nowIso;
+      resolvedAt = resolvedAt || nowIso;
+      firstRespondedAt = firstRespondedAt || nowIso;
+      addTag('ai-resolved');
+      addTag('tier-1-ai');
+      hist.push({
+        id: makeId('hist'),
+        actor: 'iDesk AI Assistant',
+        action: `Auto-resolved Tier 1 issue using KB (${(confidence * 100).toFixed(0)}% confidence)`,
+        timestamp: nowIso,
+      });
+      logAction = 'AI Auto-Resolved (Tier 1)';
+    } else if (tier === 'Tier 2' && settings.autoCreateTier2Ticket !== false) {
+      aiStatus = 'pending_approval';
+      aiPendingApproval = true;
+      addTag('ai-approval');
+      addTag('tier-2-approval');
+      hist.push({
+        id: makeId('hist'),
+        actor: 'iDesk AI Assistant',
+        action: 'Created Tier 2 ticket with AI draft awaiting human approval',
+        timestamp: nowIso,
+      });
+      logAction = 'Tier 2 Draft Queued for Human Approval';
+      const notifications = getArray('notifications');
+      notifications.unshift({
+        id: makeId('notif'),
+        title: `AI Approval Needed on #${String(current.ticketNumber)}`,
+        body: `${tier} (${(confidence * 100).toFixed(0)}%): ${summary.slice(0, 80)}`,
+        time: 'just now',
+        group: 'Today',
+        read: false,
+        ticketId: current.id,
+        kind: 'approval',
+      });
+      setArray('notifications', notifications.slice(0, 100));
+    } else if (tier === 'Tier 3') {
+      aiStatus = 'human_handoff';
+      addTag('tier-3-human');
+      hist.push({
+        id: makeId('hist'),
+        actor: 'iDesk AI Assistant',
+        action: 'Flagged as Tier 3 — purely human handling required',
+        timestamp: nowIso,
+      });
+      logAction = 'Escalated to Human Handling (Tier 3)';
+    }
+  } else {
+    if (tier === 'Tier 2') {
+      aiPendingApproval = true;
+      aiStatus = 'pending_approval';
+    } else if (tier === 'Tier 3') {
+      aiStatus = 'human_handoff';
+    }
+  }
+
+  const updatedTicket: GenericRecord = {
+    ...current,
+    status: nextStatus,
+    tags,
+    messages,
+    history: hist,
+    updatedAt: nowIso,
+    resolvedAt,
+    firstRespondedAt,
+    aiTier: tier,
+    aiStatus,
+    aiConfidence: Number(confidence.toFixed(3)),
+    aiSummary: summary,
+    aiReasoning: reasoning,
+    aiRecommendedResponse: recommendedResponse,
+    aiMatchedArticleIds: matchedArticleIds,
+    aiResolved,
+    aiResolvedAt,
+    aiPendingApproval,
+    aiLastAnalyzedAt: nowIso,
+    aiSimilarityScore: Number(topSimilarityScore.toFixed(3)),
+    aiSimilarTicketIds: similarTickets.map((s) => String(s.ticket.id)),
+  };
+  freshTickets[freshIdx] = updatedTicket;
+  setArray('tickets', freshTickets);
+
+  appendInternalLog(ticketId, {
+    actorType: options.actorId ? 'agent' : 'ai',
+    actorId: options.actorId,
+    actorName: options.actorName || 'iDesk AI Assistant',
+    action: logAction,
+    details: `${reasoning}${matchedArticles.length ? ` Matched KB: ${matchedArticles.map((a) => a.title).join(', ')}.` : ''}${shouldAutoMerge && mergeCandidateObj ? ` Candidate duplicate: #${String(mergeCandidateObj.ticket.ticketNumber)} (${(mergeCandidateObj.score * 100).toFixed(0)}%).` : ''}`,
+    tier,
+    confidence,
+    similarityScore: topSimilarityScore,
+    matchedArticleIds,
+    relatedTicketIds: similarTickets.map((s) => String(s.ticket.id)),
+  });
+
+  schedulePersist();
+  return {
+    ticket: getArray('tickets').find((t) => t.id === ticketId) as GenericRecord,
+    analysis: {
+      tier,
+      confidence,
+      summary,
+      recommendedResponse,
+      matchedArticleIds,
+      canAutoResolve,
+      shouldAutoMerge,
+      mergeCandidateTicketId,
+      reasoning,
+    },
+    matchedArticles,
+    similarTickets,
+    mergedIntoTicketId: null,
+  };
+}
+
+async function dispatchExternalChannelReply(
+  ticket: GenericRecord,
+  text: string
+): Promise<'sent_meta' | 'queued_local'> {
+  if (!ticket.externalSenderId) return 'queued_local';
+  const recipient = String(ticket.externalSenderId);
+  try {
+    if (ticket.channel === 'WhatsApp' && process.env.WHATSAPP_ACCESS_TOKEN && process.env.WHATSAPP_PHONE_NUMBER_ID) {
+      const waRes = await fetch(
+        `https://graph.facebook.com/v21.0/${encodeURIComponent(process.env.WHATSAPP_PHONE_NUMBER_ID)}/messages`,
+        {
+          method: 'POST',
+          headers: {
+            authorization: `Bearer ${process.env.WHATSAPP_ACCESS_TOKEN}`,
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify({
+            messaging_product: 'whatsapp',
+            to: recipient.replace(/[^\d]/g, ''),
+            type: 'text',
+            text: { body: text },
+          }),
+        }
+      );
+      if (waRes.ok) return 'sent_meta';
+    } else if (ticket.channel === 'Messenger' && process.env.MESSENGER_PAGE_ACCESS_TOKEN) {
+      const fbRes = await fetch(
+        `https://graph.facebook.com/v21.0/me/messages?access_token=${encodeURIComponent(process.env.MESSENGER_PAGE_ACCESS_TOKEN)}`,
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            recipient: { id: recipient },
+            message: { text },
+          }),
+        }
+      );
+      if (fbRes.ok) return 'sent_meta';
+    } else if (ticket.channel === 'Instagram' && process.env.INSTAGRAM_ACCESS_TOKEN) {
+      const igRes = await fetch(
+        `https://graph.facebook.com/v21.0/me/messages?access_token=${encodeURIComponent(process.env.INSTAGRAM_ACCESS_TOKEN)}`,
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            recipient: { id: recipient },
+            message: { text },
+          }),
+        }
+      );
+      if (igRes.ok) return 'sent_meta';
+    }
+  } catch {
+    // Keep message saved cleanly in unified ticket thread
+  }
+  return 'queued_local';
+}
+
+async function upsertKbVectorSafe(ws: GenericRecord, article: GenericRecord): Promise<void> {
+  const settings = getAiSettings(ws);
+  if (!settings.enabled || settings.mode !== 'ai_powered' || settings.autoVectorizeKb === false) return;
+  if (!(process.env.GEMINI_API_KEY || '').trim()) return;
+  try {
+    if (article.status === 'Archived') {
+      const filtered = getArray('vectorIndex').filter((v) => v.id !== `vec_kb_${String(article.id)}`);
+      setArray('vectorIndex', filtered);
+      schedulePersist();
+      return;
+    }
+    const text = buildKbVectorText(article);
+    const [embedding] = await embedTextsBatch([text]);
+    const index = getArray('vectorIndex');
+    const vecId = `vec_kb_${String(article.id)}`;
+    const entry: GenericRecord = {
+      id: vecId,
+      kind: 'kb',
+      refId: String(article.id),
+      title: String(article.title || ''),
+      text: text.slice(0, 500),
+      embedding,
+      updatedAt: new Date().toISOString(),
+    };
+    const existingIdx = index.findIndex((v) => v.id === vecId);
+    if (existingIdx >= 0) index[existingIdx] = entry;
+    else index.push(entry);
+    setArray('vectorIndex', index);
+    ws.aiSettings = { ...settings, lastVectorizedAt: new Date().toISOString() };
+    schedulePersist();
+  } catch {
+    // Non-blocking auto-indexing on article save; explicit /api/ai/vectorize reports full errors
+  }
+}
+
+async function runInboundAiSafely(ws: GenericRecord, ticket: GenericRecord, channel: string): Promise<{
+  ticket: GenericRecord;
+  aiResult?: GenericRecord;
+  aiError?: string;
+  mergedIntoTicketId?: string | null;
+}> {
+  if (!isAiActiveForChannel(ws, channel)) {
+    const latest = getArray('tickets').find((t) => t.id === ticket.id) || ticket;
+    return { ticket: latest };
+  }
+  try {
+    const res = await analyzeTicketWithGemini(ws, String(ticket.id), {
+      applyAutomation: true,
+      actorName: 'iDesk AI Assistant',
+    });
+    if (res.ticket.aiResolved && res.analysis.recommendedResponse) {
+      void dispatchExternalChannelReply(res.ticket, String(res.analysis.recommendedResponse));
+    }
+    return {
+      ticket: res.ticket,
+      aiResult: res.analysis,
+      mergedIntoTicketId: res.mergedIntoTicketId,
+    };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'AI processing failed';
+    const tickets = getArray('tickets');
+    const idx = tickets.findIndex((t) => t.id === ticket.id);
+    if (idx >= 0) {
+      tickets[idx] = { ...tickets[idx], aiStatus: 'error' };
+      setArray('tickets', tickets);
+    }
+    appendInternalLog(String(ticket.id), {
+      actorType: 'system',
+      actorName: 'AI Automation Engine',
+      action: 'AI triage unavailable',
+      details: `Ticket remained in manual queue. Error: ${message}`,
+    });
+    return { ticket: getArray('tickets').find((t) => t.id === ticket.id) || ticket, aiError: message };
+  }
+}
+
 loadStoreFromDisk();
+syncEnvSuperAdmin();
 
 async function startServer() {
   const app = express();
   app.disable('x-powered-by');
   app.use(
     express.json({
-      limit: '5mb',
+      limit: '10mb',
       verify: (req: Request & { rawBody?: Buffer }, _res, buf) => {
         if (req.originalUrl.startsWith('/api/webhooks/')) {
           req.rawBody = buf;
@@ -915,21 +2300,28 @@ async function startServer() {
     next();
   });
 
-  // ---- Health ----
-  app.get('/api/health', (_req: Request, res: Response) => {
-    const tickets = getArray('tickets').filter((t) => !t.deleted);
-    const customers = getArray('customers');
-    const articles = getArray('articles');
-    res.json({
+  // ---- Health (public liveness only; record counts require auth) ----
+  app.get('/api/health', (req: Request, res: Response) => {
+    const authed = Boolean(getCallerAgent(req));
+    const base = {
       status: 'ok',
       timestamp: new Date().toISOString(),
       uptimeSeconds: Math.round(process.uptime()),
-      storage: 'disk-json',
       initialized: Boolean(workspaceSnapshot),
+      authConfigured: authUsers.size > 0,
+    };
+    if (!authed) {
+      res.json(base);
+      return;
+    }
+    const tickets = getArray('tickets').filter((t) => !t.deleted);
+    res.json({
+      ...base,
+      storage: 'disk-json',
       counts: {
         tickets: tickets.length,
-        customers: customers.length,
-        articles: articles.length,
+        customers: getArray('customers').length,
+        articles: getArray('articles').length,
         accounts: getArray('accounts').length,
         tasks: getArray('tasks').length,
         webhooks: getArray('webhooks').length,
@@ -937,9 +2329,233 @@ async function startServer() {
     });
   });
 
+  // ---- Production Authentication APIs ----
+  app.get('/api/auth/status', (_req: Request, res: Response) => {
+    const security = (workspaceSnapshot?.security || {}) as GenericRecord;
+    const publicPortalEnabled = workspaceSnapshot ? security.publicPortalEnabled !== false : false;
+    res.json({
+      data: {
+        hasCredentials: authUsers.size > 0,
+        workspaceInitialized: Boolean(workspaceSnapshot && Array.isArray(workspaceSnapshot.agents) && workspaceSnapshot.agents.length > 0),
+        envSuperAdminConfigured: Boolean(normalizeUsername(process.env.SUPER_ADMIN_USERNAME) && process.env.SUPER_ADMIN_PASSWORD),
+        envAdminConfigured: Boolean((process.env.ADMIN_ACCESS_PASSCODE || '').trim()),
+        allowPublicPortal: publicPortalEnabled,
+        setupContactEmail: 'hello@work.jelvan.pro',
+      },
+    });
+  });
+
+  // Public self-signup is permanently disabled. Accounts are provisioned strictly by Super Admin / Admin.
+  app.post('/api/auth/setup', (_req: Request, res: Response) => {
+    res.status(403).json({
+      error: 'Self-signup is disabled. Email hello@work.jelvan.pro for setup or a customized ticketing system.',
+    });
+  });
+
+  app.post('/api/auth/login', (req: Request, res: Response) => {
+    const body = (req.body || {}) as GenericRecord;
+    const identifier = normalizeUsername(body.username || body.email);
+    const password = typeof body.password === 'string' ? body.password : '';
+    const ipKey = `login:ip:${getClientIp(req)}`;
+    const userKey = `login:user:${identifier}`;
+    const windowMs = 15 * 60000;
+
+    const ipRate = checkRateLimit(ipKey, 20, windowMs);
+    if (!ipRate.allowed) {
+      res.setHeader('Retry-After', String(ipRate.retryAfterSecs));
+      res.status(429).json({ error: `Too many sign-in attempts. Try again in ${ipRate.retryAfterSecs}s.` });
+      return;
+    }
+    if (identifier) {
+      const userRate = checkRateLimit(userKey, 8, windowMs);
+      if (!userRate.allowed) {
+        res.setHeader('Retry-After', String(userRate.retryAfterSecs));
+        res.status(429).json({ error: `Account temporarily throttled. Try again in ${userRate.retryAfterSecs}s.` });
+        return;
+      }
+    }
+
+    if (!identifier || !password) {
+      recordFailedAttempt(ipKey, windowMs);
+      res.status(400).json({ error: 'Please enter your username and password.' });
+      return;
+    }
+
+    if (authUsers.size === 0) {
+      res.status(503).json({
+        error: 'System credentials are not configured yet. Email hello@work.jelvan.pro for setup.',
+      });
+      return;
+    }
+
+    // Look up agent strictly by username (also allows matching exact email if an account uses email as login)
+    const agents = getArray('agents');
+    let agent = agents.find((a) => normalizeUsername(a.username) === identifier);
+    if (!agent && isValidEmail(identifier)) {
+      agent = agents.find((a) => String(a.email || '').toLowerCase() === identifier);
+    }
+    let cred = agent ? authUsers.get(String(agent.id)) : undefined;
+    if (!cred) {
+      for (const c of authUsers.values()) {
+        if (normalizeUsername(c.username) === identifier) {
+          cred = c;
+          agent = agents.find((a) => String(a.id) === c.agentId);
+          break;
+        }
+      }
+    }
+
+    if (!agent || !cred || !verifyPasswordHash(password, cred)) {
+      recordFailedAttempt(ipKey, windowMs);
+      recordFailedAttempt(userKey, windowMs);
+      recordLog('POST', '/api/auth/login', 401, `Failed sign-in attempt for ${identifier}`);
+      res.status(401).json({ error: 'Invalid username or password.' });
+      return;
+    }
+
+    if (agent.active === false) {
+      recordLog('POST', '/api/auth/login', 403, `Suspended account login blocked (${identifier})`);
+      res.status(403).json({ error: 'This account has been suspended. Please contact your administrator.' });
+      return;
+    }
+
+    clearRateLimit(userKey);
+    agent.presence = 'Online';
+    agent.lastActiveAt = new Date().toISOString();
+    setArray('agents', agents);
+
+    const { token, expiresAt } = createAuthSession(String(agent.id), req);
+    appendAdminAudit(agent, 'Signed in to iDesk', String(agent.username || agent.email), 'Security');
+    recordLog('POST', '/api/auth/login', 200, `${String(agent.name)} signed in`);
+    writeStoreToDiskNow();
+
+    res.json({
+      data: {
+        token,
+        expiresAt: new Date(expiresAt).toISOString(),
+        agent,
+        mustChangePassword: Boolean(cred.mustChangePassword),
+      },
+    });
+  });
+
+  app.get('/api/auth/me', (req: Request, res: Response) => {
+    const verified = getAuthenticatedSession(req);
+    if (!verified) {
+      res.status(401).json({ error: 'Authentication required. Please sign in.' });
+      return;
+    }
+    const cred = authUsers.get(String(verified.agent.id));
+    res.json({
+      data: {
+        agent: verified.agent,
+        expiresAt: new Date(verified.session.expiresAt).toISOString(),
+        mustChangePassword: Boolean(cred?.mustChangePassword),
+        adminSessionValid: isValidAdminSession(req).valid,
+      },
+    });
+  });
+
+  app.post('/api/auth/logout', (req: Request, res: Response) => {
+    const verified = getAuthenticatedSession(req);
+    if (verified) {
+      authSessions.delete(verified.tokenHash);
+      const extraAdminToken = cleanString(req.header('x-admin-token'), 200);
+      if (extraAdminToken) adminSessions.delete(extraAdminToken);
+      if (!agentHasActiveSession(String(verified.agent.id))) {
+        const agents = getArray('agents');
+        const target = agents.find((a) => String(a.id) === String(verified.agent.id));
+        if (target) {
+          target.presence = 'Offline';
+          setArray('agents', agents);
+        }
+      }
+      recordLog('POST', '/api/auth/logout', 200, `${String(verified.agent.name)} signed out`);
+      writeStoreToDiskNow();
+    }
+    res.json({ data: { loggedOut: true } });
+  });
+
+  app.post('/api/auth/change-password', (req: Request, res: Response) => {
+    const verified = getAuthenticatedSession(req);
+    if (!verified) {
+      res.status(401).json({ error: 'Authentication required. Please sign in.' });
+      return;
+    }
+    const body = (req.body || {}) as GenericRecord;
+    const currentPassword = typeof body.currentPassword === 'string' ? body.currentPassword : '';
+    const newPassword = typeof body.newPassword === 'string' ? body.newPassword : '';
+    const cred = authUsers.get(String(verified.agent.id));
+    if (!cred) {
+      res.status(400).json({ error: 'No password credential found for this account.' });
+      return;
+    }
+    if (!cred.mustChangePassword && !verifyPasswordHash(currentPassword, cred)) {
+      res.status(401).json({ error: 'Current password is incorrect.' });
+      return;
+    }
+    const pwErr = validateNewPassword(newPassword);
+    if (pwErr) {
+      res.status(400).json({ error: pwErr });
+      return;
+    }
+    if (currentPassword && currentPassword === newPassword) {
+      res.status(400).json({ error: 'New password must be different from your current password.' });
+      return;
+    }
+    const { salt, hash } = hashPasscode(newPassword);
+    cred.salt = salt;
+    cred.hash = hash;
+    cred.mustChangePassword = false;
+    cred.updatedAt = new Date().toISOString();
+    authUsers.set(String(verified.agent.id), cred);
+    revokeSessionsForAgent(String(verified.agent.id), verified.tokenHash);
+    appendAdminAudit(verified.agent, 'Changed account password', String(verified.agent.email), 'Security');
+    recordLog('POST', '/api/auth/change-password', 200, `${String(verified.agent.name)} updated password`);
+    writeStoreToDiskNow();
+    res.json({ data: { changed: true } });
+  });
+
+  // ---- Default-deny API authentication gate (public allowlist only) ----
+  app.use('/api', (req: Request, res: Response, next: NextFunction) => {
+    const p = req.path;
+    const m = req.method.toUpperCase();
+    // Explicitly public endpoints
+    if (
+      (m === 'GET' && p === '/health') ||
+      (m === 'GET' && p === '/auth/status') ||
+      (m === 'POST' && p === '/auth/setup') ||
+      (m === 'POST' && p === '/auth/login') ||
+      (m === 'POST' && p === '/public/tickets') ||
+      (m === 'GET' && p.startsWith('/public/chat/')) ||
+      (m === 'POST' && p === '/omnichannel/inbound') ||
+      (m === 'GET' && p === '/webhooks/meta') ||
+      (m === 'POST' && (p === '/webhooks/whatsapp' || p === '/webhooks/messenger' || p === '/webhooks/instagram' || p === '/webhooks/email'))
+    ) {
+      next();
+      return;
+    }
+    const verified = getAuthenticatedSession(req);
+    if (!verified) {
+      res.status(401).json({ error: 'Authentication required. Please sign in.' });
+      return;
+    }
+    next();
+  });
+
   // ---- Workspace Snapshot Sync ----
-  app.get('/api/workspace', (_req: Request, res: Response) => {
-    res.json({ data: workspaceSnapshot });
+  app.get('/api/workspace', (req: Request, res: Response) => {
+    const caller = getCallerAgent(req);
+    if (!workspaceSnapshot) {
+      res.json({ data: null });
+      return;
+    }
+    res.json({
+      data: {
+        ...workspaceSnapshot,
+        currentAgentId: caller ? String(caller.id) : workspaceSnapshot.currentAgentId,
+      },
+    });
   });
 
   app.put('/api/workspace', (req: Request, res: Response) => {
@@ -952,28 +2568,37 @@ async function startServer() {
       res.status(400).json({ error: 'Workspace payload missing required arrays' });
       return;
     }
-    // Preserve server-managed webhooks list if client omitted it
+    // Preserve server-managed webhooks & vectorIndex if client omitted them
     if (!Array.isArray(body.webhooks) && Array.isArray(workspaceSnapshot?.webhooks)) {
       body.webhooks = workspaceSnapshot!.webhooks;
     }
-    // Privilege escalation guard: if workspace already exists, non-admins (or locked admin sessions)
-    // cannot overwrite authoritative RBAC, agent roster, teams, shifts, security policies, or audit logs.
+    if (!Array.isArray(body.vectorIndex) && Array.isArray(workspaceSnapshot?.vectorIndex)) {
+      body.vectorIndex = workspaceSnapshot!.vectorIndex;
+    }
+    if (!body.aiSettings && workspaceSnapshot?.aiSettings) {
+      body.aiSettings = workspaceSnapshot.aiSettings;
+    }
+    // Always keep agents roster server-authoritative (accounts mutate only via /api/agents)
+    // and protect RBAC, teams, shifts, security policies, AI policy, vectors, webhooks, and audit logs.
     if (workspaceSnapshot && Array.isArray(workspaceSnapshot.agents) && workspaceSnapshot.agents.length > 0) {
       const caller = getCallerAgent(req);
+      body.agents = workspaceSnapshot.agents;
       const canAdminSync =
         Boolean(caller) &&
-        caller!.role === 'Admin' &&
+        (caller!.role === 'Super Admin' || caller!.role === 'Admin') &&
         caller!.active !== false &&
         (!isAdminLockActive() || isValidAdminSession(req).valid);
       if (!canAdminSync) {
-        body.agents = workspaceSnapshot.agents;
         body.rolePermissions = workspaceSnapshot.rolePermissions;
         body.teams = workspaceSnapshot.teams;
         body.shifts = workspaceSnapshot.shifts;
         body.security = workspaceSnapshot.security;
         body.adminAudit = workspaceSnapshot.adminAudit;
         body.webhooks = workspaceSnapshot.webhooks;
+        body.aiSettings = workspaceSnapshot.aiSettings;
+        body.vectorIndex = workspaceSnapshot.vectorIndex;
       }
+      body.currentAgentId = caller ? String(caller.id) : workspaceSnapshot.currentAgentId;
     }
     workspaceSnapshot = body;
     schedulePersist();
@@ -981,16 +2606,25 @@ async function startServer() {
   });
 
   app.post('/api/workspace/reset', (req: Request, res: Response) => {
-    if (workspaceSnapshot && Array.isArray(workspaceSnapshot.agents) && workspaceSnapshot.agents.length > 0) {
-      const caller = requirePermission(req, res, 'manageBackups', true);
-      if (!caller) return;
+    const caller = requirePermission(req, res, 'manageBackups', true);
+    if (!caller) return;
+    if (!isSuperAdminAgent(caller)) {
+      res.status(403).json({ error: 'Only the Super Admin can clear the entire workspace.' });
+      return;
     }
-    workspaceSnapshot = null;
+    const existingPrivileged = getArray('agents').filter(
+      (a) => a.role === 'Super Admin' || a.role === 'Admin'
+    );
+    workspaceSnapshot = createCleanProductionWorkspace(caller);
+    if (existingPrivileged.length > 1) {
+      workspaceSnapshot.agents = existingPrivileged;
+    }
     collections.clear();
     activityLog = [];
     writeStoreToDiskNow();
-    recordLog('POST', '/api/workspace/reset', 200, 'Workspace reset to defaults');
-    res.json({ data: { reset: true } });
+    appendAdminAudit(caller, 'Cleared workspace records to clean production state', 'Workspace', 'System');
+    recordLog('POST', '/api/workspace/reset', 200, 'Workspace data cleared');
+    res.json({ data: { reset: true, workspace: workspaceSnapshot } });
   });
 
   app.get('/api/workspace/export', (req: Request, res: Response) => {
@@ -1161,7 +2795,7 @@ async function startServer() {
     res.json({ data: ticket });
   });
 
-  app.post('/api/tickets', (req: Request, res: Response) => {
+  app.post('/api/tickets', async (req: Request, res: Response) => {
     const ws = ensureWorkspaceInitialized(res);
     if (!ws) return;
     const body = (req.body || {}) as GenericRecord;
@@ -1170,15 +2804,33 @@ async function startServer() {
       res.status(400).json({ error: 'Ticket subject is required' });
       return;
     }
-    const ticket = createServerTicket(ws, body, cleanString(body.actor, 80) || 'API');
-    recordLog('POST', '/api/tickets', 201, `Created ticket #${String(ticket.ticketNumber)}`);
-    res.status(201).json({ data: ticket });
+    const actor = cleanString(body.actor, 80) || 'API';
+    const ticket = createServerTicket(ws, body, actor);
+    appendInternalLog(String(ticket.id), {
+      actorType: 'agent',
+      actorName: actor,
+      action: 'Created ticket',
+      details: `Opened via ${String(ticket.channel || 'Email')} with priority ${String(ticket.priority || 'Normal')}.`,
+    });
+    const freshTicket = getArray('tickets').find((t) => t.id === ticket.id) || ticket;
+    const aiOutcome = await runInboundAiSafely(ws, freshTicket, String(freshTicket.channel || 'Email'));
+    recordLog('POST', '/api/tickets', 201, `Created ticket #${String(aiOutcome.ticket.ticketNumber)}`);
+    res.status(201).json({
+      data: aiOutcome.ticket,
+      aiResult: aiOutcome.aiResult || null,
+      aiError: aiOutcome.aiError || null,
+      mergedIntoTicketId: aiOutcome.mergedIntoTicketId || null,
+    });
   });
 
   // Public Web Form intake endpoint
-  app.post('/api/public/tickets', (req: Request, res: Response) => {
+  app.post('/api/public/tickets', async (req: Request, res: Response) => {
     const ws = ensureWorkspaceInitialized(res);
     if (!ws) return;
+    if ((ws.security as GenericRecord | undefined)?.publicPortalEnabled === false) {
+      res.status(403).json({ error: 'Public support portal is currently disabled by administrator policy.' });
+      return;
+    }
     const body = (req.body || {}) as GenericRecord;
     const name = cleanString(body.name, 140);
     const email = cleanString(body.email, 254);
@@ -1202,9 +2854,26 @@ async function startServer() {
       },
       'Web Form'
     );
-    recordLog('POST', '/api/public/tickets', 201, `Web intake ticket #${String(ticket.ticketNumber)}`);
+    appendInternalLog(String(ticket.id), {
+      actorType: 'system',
+      actorName: 'Web Form Intake',
+      action: 'Submitted via public Web Form',
+      details: `From ${name} (${email})`,
+    });
+    const aiOutcome = await runInboundAiSafely(ws, ticket, 'Web');
+    const finalTicket = aiOutcome.ticket;
+    recordLog('POST', '/api/public/tickets', 201, `Web intake ticket #${String(finalTicket.ticketNumber)}`);
     res.status(201).json({
-      data: { id: ticket.id, ticketNumber: ticket.ticketNumber, status: ticket.status },
+      data: {
+        id: finalTicket.id,
+        ticketNumber: finalTicket.ticketNumber,
+        status: finalTicket.status,
+        aiTier: finalTicket.aiTier || null,
+        aiResolved: Boolean(finalTicket.aiResolved),
+        aiPendingApproval: Boolean(finalTicket.aiPendingApproval),
+        mergedIntoTicketId: aiOutcome.mergedIntoTicketId || null,
+        aiError: aiOutcome.aiError || null,
+      },
     });
   });
 
@@ -1227,6 +2896,7 @@ async function startServer() {
       'classification',
       'assigneeId',
       'tags',
+      'relatedArticleIds',
       'resolutionNotes',
       'rootCause',
       'spam',
@@ -1239,6 +2909,18 @@ async function startServer() {
     const next: GenericRecord = { ...current, updatedAt: nowIso };
     for (const key of allowed) {
       if (patch[key] !== undefined) next[key] = patch[key];
+    }
+    if (patch.relatedArticleIds !== undefined) {
+      const validArticleIds = new Set(getArray('articles').map((a) => String(a.id)));
+      next.relatedArticleIds = Array.isArray(patch.relatedArticleIds)
+        ? Array.from(
+            new Set(
+              patch.relatedArticleIds
+                .map((id) => cleanString(id, 100))
+                .filter((id) => validArticleIds.has(id))
+            )
+          ).slice(0, 12)
+        : [];
     }
     if (next.status && !VALID_STATUSES.includes(next.status as (typeof VALID_STATUSES)[number])) {
       res.status(400).json({ error: 'Invalid status' });
@@ -1261,9 +2943,24 @@ async function startServer() {
     next.history = hist;
     tickets[idx] = next;
     setArray('tickets', tickets);
-    recordLog('PATCH', `/api/tickets/${req.params.id}`, 200, `Updated #${String(next.ticketNumber)}`);
+    const changes: string[] = [];
+    if (patch.status && patch.status !== current.status) changes.push(`status ${String(current.status)} → ${String(patch.status)}`);
+    if (patch.priority && patch.priority !== current.priority) changes.push(`priority ${String(current.priority)} → ${String(patch.priority)}`);
+    if (patch.assigneeId !== undefined && patch.assigneeId !== current.assigneeId) {
+      const agents = getArray('agents');
+      const nextOwner = agents.find((a) => a.id === patch.assigneeId)?.name || 'Unassigned';
+      changes.push(`owner → ${String(nextOwner)}`);
+    }
+    if (patch.departmentId && patch.departmentId !== current.departmentId) changes.push(`department → ${String(patch.departmentId)}`);
+    appendInternalLog(String(next.id), {
+      actorType: 'agent',
+      actorName: cleanString(patch.actor, 80) || 'API',
+      action: cleanString(patch.auditNote, 200) || 'Updated ticket properties',
+      details: changes.length ? changes.join(' · ') : 'Ticket fields updated via API.',
+    });
+    recordLog('PATCH', `/api/tickets/${String(req.params.id)}`, 200, `Updated #${String(next.ticketNumber)}`);
     void dispatchWebhooks('ticket.updated', { id: next.id, ticketNumber: next.ticketNumber, status: next.status, priority: next.priority });
-    res.json({ data: next });
+    res.json({ data: getArray('tickets').find((t) => t.id === next.id) || next });
   });
 
   app.delete('/api/tickets/:id', (req: Request, res: Response) => {
@@ -1348,7 +3045,13 @@ async function startServer() {
       messages,
     };
     setArray('tickets', tickets);
-    recordLog('POST', `/api/tickets/${req.params.id}/messages`, 201, `Added ${authorType} message`);
+    appendInternalLog(String(ticket.id), {
+      actorType: authorType === 'agent' ? 'agent' : 'system',
+      actorName: cleanString(body.authorName, 120) || 'Support Agent',
+      action: authorType === 'note' ? 'Added internal note' : `Posted ${authorType} message`,
+      details: `${text.slice(0, 140)}${nextStatus !== ticket.status ? ` (status → ${nextStatus})` : ''}`,
+    });
+    recordLog('POST', `/api/tickets/${String(req.params.id)}/messages`, 201, `Added ${authorType} message`);
     void dispatchWebhooks('ticket.replied', { ticketId: ticket.id, ticketNumber: ticket.ticketNumber, authorType });
     res.status(201).json({ data: message });
   });
@@ -1472,9 +3175,14 @@ async function startServer() {
     });
   });
 
-  app.post('/api/omnichannel/inbound', (req: Request, res: Response) => {
+  app.post('/api/omnichannel/inbound', async (req: Request, res: Response) => {
     const ws = ensureWorkspaceInitialized(res);
     if (!ws) return;
+    const caller = getCallerAgent(req);
+    if (!caller && (ws.security as GenericRecord | undefined)?.publicPortalEnabled === false) {
+      res.status(403).json({ error: 'Public support portal is currently disabled by administrator policy.' });
+      return;
+    }
     const body = (req.body || {}) as GenericRecord;
     const message = cleanString(body.body || body.message, 8000);
     const channel = cleanString(body.channel, 40) || 'Chat';
@@ -1502,18 +3210,23 @@ async function startServer() {
       },
       `${channel} Intake`
     );
+    const aiOutcome = await runInboundAiSafely(ws, ticket, channel);
+    const finalTicket = aiOutcome.ticket;
     recordLog(
       'POST',
       '/api/omnichannel/inbound',
       created ? 201 : 200,
-      `${channel} -> #${String(ticket.ticketNumber)} (${created ? 'new' : 'threaded'})`
+      `${channel} -> #${String(finalTicket.ticketNumber)} (${created ? 'new' : 'threaded'}${aiOutcome.aiResult ? `, AI ${String(aiOutcome.aiResult.tier)}` : ''})`
     );
     res.status(created ? 201 : 200).json({
       data: {
         created,
-        ticket,
-        ticketId: ticket.id,
-        ticketNumber: ticket.ticketNumber,
+        ticket: finalTicket,
+        ticketId: finalTicket.id,
+        ticketNumber: finalTicket.ticketNumber,
+        aiResult: aiOutcome.aiResult || null,
+        aiError: aiOutcome.aiError || null,
+        mergedIntoTicketId: aiOutcome.mergedIntoTicketId || null,
       },
     });
   });
@@ -1544,6 +3257,9 @@ async function startServer() {
         ticketNumber: ticket.ticketNumber,
         status: ticket.status,
         channel: ticket.channel,
+        aiTier: ticket.aiTier || null,
+        aiResolved: Boolean(ticket.aiResolved),
+        aiPendingApproval: Boolean(ticket.aiPendingApproval),
         messages: publicMessages,
       },
     });
@@ -1596,59 +3312,19 @@ async function startServer() {
     setArray('tickets', tickets);
 
     let delivery: 'sent_meta' | 'internal_note' | 'queued_local' = authorType === 'note' ? 'internal_note' : 'queued_local';
-    if (authorType === 'agent' && ticket.externalSenderId) {
-      const recipient = String(ticket.externalSenderId);
-      try {
-        if (ticket.channel === 'WhatsApp' && process.env.WHATSAPP_ACCESS_TOKEN && process.env.WHATSAPP_PHONE_NUMBER_ID) {
-          const waRes = await fetch(
-            `https://graph.facebook.com/v21.0/${encodeURIComponent(process.env.WHATSAPP_PHONE_NUMBER_ID)}/messages`,
-            {
-              method: 'POST',
-              headers: {
-                authorization: `Bearer ${process.env.WHATSAPP_ACCESS_TOKEN}`,
-                'content-type': 'application/json',
-              },
-              body: JSON.stringify({
-                messaging_product: 'whatsapp',
-                to: recipient.replace(/[^\d]/g, ''),
-                type: 'text',
-                text: { body: text },
-              }),
-            }
-          );
-          if (waRes.ok) delivery = 'sent_meta';
-        } else if (ticket.channel === 'Messenger' && process.env.MESSENGER_PAGE_ACCESS_TOKEN) {
-          const fbRes = await fetch(
-            `https://graph.facebook.com/v21.0/me/messages?access_token=${encodeURIComponent(process.env.MESSENGER_PAGE_ACCESS_TOKEN)}`,
-            {
-              method: 'POST',
-              headers: { 'content-type': 'application/json' },
-              body: JSON.stringify({
-                recipient: { id: recipient },
-                message: { text },
-              }),
-            }
-          );
-          if (fbRes.ok) delivery = 'sent_meta';
-        } else if (ticket.channel === 'Instagram' && process.env.INSTAGRAM_ACCESS_TOKEN) {
-          const igRes = await fetch(
-            `https://graph.facebook.com/v21.0/me/messages?access_token=${encodeURIComponent(process.env.INSTAGRAM_ACCESS_TOKEN)}`,
-            {
-              method: 'POST',
-              headers: { 'content-type': 'application/json' },
-              body: JSON.stringify({
-                recipient: { id: recipient },
-                message: { text },
-              }),
-            }
-          );
-          if (igRes.ok) delivery = 'sent_meta';
-        }
-      } catch {
-        // Keep message saved cleanly in unified ticket thread
-      }
+    if (authorType === 'agent') {
+      delivery = await dispatchExternalChannelReply(ticket, text);
     }
 
+    appendInternalLog(ticketId, {
+      actorType: 'agent',
+      actorName: cleanString(body.authorName, 120) || 'Support Agent',
+      action:
+        authorType === 'note'
+          ? 'Added internal note'
+          : `Sent ${String(ticket.channel || 'Chat')} reply (${delivery})`,
+      details: `${text.slice(0, 140)}${nextStatus !== ticket.status ? ` (status → ${nextStatus})` : ''}`,
+    });
     recordLog('POST', '/api/omnichannel/reply', 201, `Reply on #${String(ticket.ticketNumber)} (${delivery})`);
     res.status(201).json({ data: { message: msg, delivery } });
   });
@@ -1690,7 +3366,7 @@ async function startServer() {
           if (!textBody) continue;
           const contact = contacts.find((c) => c.wa_id === from);
           const profileName = cleanString((contact?.profile as GenericRecord | undefined)?.name, 140) || from;
-          routeInboundOmnichannelMessage(
+          const routed = routeInboundOmnichannelMessage(
             ws,
             {
               channel: 'WhatsApp',
@@ -1700,6 +3376,9 @@ async function startServer() {
             },
             'WhatsApp Webhook'
           );
+          if (isAiActiveForChannel(ws, 'WhatsApp')) {
+            void runInboundAiSafely(ws, routed.ticket, 'WhatsApp');
+          }
           processed++;
         }
       }
@@ -1726,7 +3405,7 @@ async function startServer() {
         const senderId = cleanString((ev.sender as GenericRecord | undefined)?.id, 120);
         const textBody = cleanString((ev.message as GenericRecord | undefined)?.text, 8000);
         if (!textBody) continue;
-        routeInboundOmnichannelMessage(
+        const routed = routeInboundOmnichannelMessage(
           ws,
           {
             channel: 'Messenger',
@@ -1736,6 +3415,9 @@ async function startServer() {
           },
           'Messenger Webhook'
         );
+        if (isAiActiveForChannel(ws, 'Messenger')) {
+          void runInboundAiSafely(ws, routed.ticket, 'Messenger');
+        }
         processed++;
       }
     }
@@ -1761,7 +3443,7 @@ async function startServer() {
         const senderId = cleanString((ev.sender as GenericRecord | undefined)?.id, 120);
         const textBody = cleanString((ev.message as GenericRecord | undefined)?.text, 8000);
         if (!textBody) continue;
-        routeInboundOmnichannelMessage(
+        const routed = routeInboundOmnichannelMessage(
           ws,
           {
             channel: 'Instagram',
@@ -1771,6 +3453,9 @@ async function startServer() {
           },
           'Instagram Webhook'
         );
+        if (isAiActiveForChannel(ws, 'Instagram')) {
+          void runInboundAiSafely(ws, routed.ticket, 'Instagram');
+        }
         processed++;
       }
     }
@@ -1809,6 +3494,9 @@ async function startServer() {
       },
       'Email Webhook'
     );
+    if (isAiActiveForChannel(ws, 'Email')) {
+      void runInboundAiSafely(ws, ticket, 'Email');
+    }
     recordLog('POST', '/api/webhooks/email', created ? 201 : 200, `Email -> #${String(ticket.ticketNumber)}`);
     res.status(created ? 201 : 200).json({
       data: { created, ticketId: ticket.id, ticketNumber: ticket.ticketNumber },
@@ -1884,11 +3572,40 @@ async function startServer() {
       }
       const items = getArray(key);
       const id = isSafeKey(body.id) ? String(body.id) : makeId(prefix);
-      const record: GenericRecord = { ...body, id, createdAt: body.createdAt || new Date().toISOString() };
+      let extraArticleFields: GenericRecord = {};
+      if (key === 'articles') {
+        const existingCode = cleanString(body.kbCode, 32).toUpperCase();
+        if (existingCode) {
+          extraArticleFields = { kbCode: existingCode };
+        } else {
+          let maxNum = 1000;
+          items.forEach((item, idx) => {
+            const raw = cleanString(item.kbCode, 32);
+            const code = raw
+              ? raw.toUpperCase()
+              : (() => {
+                  const m = String(item.id || '').match(/^kb_(\d+)$/i);
+                  return m ? `KB-${1000 + Number(m[1])}` : `KB-${1001 + idx}`;
+                })();
+            const nm = code.match(/(\d+)$/);
+            if (nm && Number(nm[1]) > maxNum) maxNum = Number(nm[1]);
+          });
+          extraArticleFields = { kbCode: `KB-${maxNum + 1}` };
+        }
+      }
+      const record: GenericRecord = {
+        ...body,
+        ...extraArticleFields,
+        id,
+        createdAt: body.createdAt || new Date().toISOString(),
+      };
       const existingIdx = items.findIndex((i) => i.id === id);
       if (existingIdx >= 0) items[existingIdx] = record;
       else items.unshift(record);
       setArray(key, items);
+      if (key === 'articles' && workspaceSnapshot) {
+        void upsertKbVectorSafe(workspaceSnapshot, record);
+      }
       recordLog('POST', basePath, 201, `Saved ${key} record ${id}`);
       res.status(201).json({ data: record });
     });
@@ -1906,7 +3623,10 @@ async function startServer() {
       delete body.id;
       items[idx] = { ...items[idx], ...body, updatedAt: new Date().toISOString() };
       setArray(key, items);
-      recordLog('PATCH', `${basePath}/${req.params.id}`, 200, `Updated ${key} record`);
+      if (key === 'articles' && workspaceSnapshot) {
+        void upsertKbVectorSafe(workspaceSnapshot, items[idx]);
+      }
+      recordLog('PATCH', `${basePath}/${String(req.params.id)}`, 200, `Updated ${key} record`);
       res.json({ data: items[idx] });
     });
 
@@ -1920,7 +3640,11 @@ async function startServer() {
         return;
       }
       setArray(key, next);
-      recordLog('DELETE', `${basePath}/${req.params.id}`, 200, `Deleted ${key} record`);
+      if (key === 'articles') {
+        const filteredVecs = getArray('vectorIndex').filter((v) => v.id !== `vec_kb_${String(req.params.id)}`);
+        setArray('vectorIndex', filteredVecs);
+      }
+      recordLog('DELETE', `${basePath}/${String(req.params.id)}`, 200, `Deleted ${key} record`);
       res.json({ data: { deleted: true } });
     });
   }
@@ -2100,7 +3824,7 @@ async function startServer() {
     const token = crypto.randomBytes(32).toString('hex');
     const timeoutMins = Number((workspaceSnapshot?.security as GenericRecord | undefined)?.sessionTimeoutMins) || 480;
     const expiresAt = Date.now() + Math.max(15, Math.min(1440, timeoutMins)) * 60000;
-    adminSessions.set(token, { createdAt: Date.now(), expiresAt });
+    adminSessions.set(token, { createdAt: Date.now(), expiresAt, agentId: String(caller.id) });
     appendAdminAudit(caller, 'Enabled Admin Passcode protection', 'Admin Security', 'Security');
     recordLog('POST', '/api/admin/auth/setup', 201, 'Admin passcode claimed');
     res.status(201).json({
@@ -2109,19 +3833,30 @@ async function startServer() {
   });
 
   app.post('/api/admin/auth/login', (req: Request, res: Response) => {
+    const caller = requirePermission(req, res, 'manageSecurity', false);
+    if (!caller) return;
+    const ipKey = `admin-lock:${getClientIp(req)}:${String(caller.id)}`;
+    const rate = checkRateLimit(ipKey, 8, 15 * 60000);
+    if (!rate.allowed) {
+      res.setHeader('Retry-After', String(rate.retryAfterSecs));
+      res.status(429).json({ error: `Too many passcode attempts. Try again in ${rate.retryAfterSecs}s.` });
+      return;
+    }
     if (!isAdminLockActive()) {
       res.status(400).json({ error: 'No Admin passcode is configured yet.' });
       return;
     }
     const passcode = cleanString((req.body as GenericRecord)?.passcode, 128);
     if (!passcode || !verifyPasscodeAgainstStore(passcode)) {
+      recordFailedAttempt(ipKey, 15 * 60000);
       res.status(401).json({ error: 'Invalid Admin passcode.' });
       return;
     }
+    clearRateLimit(ipKey);
     const token = crypto.randomBytes(32).toString('hex');
     const timeoutMins = Number((workspaceSnapshot?.security as GenericRecord | undefined)?.sessionTimeoutMins) || 480;
     const expiresAt = Date.now() + Math.max(15, Math.min(1440, timeoutMins)) * 60000;
-    adminSessions.set(token, { createdAt: Date.now(), expiresAt });
+    adminSessions.set(token, { createdAt: Date.now(), expiresAt, agentId: String(caller.id) });
     recordLog('POST', '/api/admin/auth/login', 200, 'Admin session unlocked');
     res.json({
       data: { token, expiresAt: new Date(expiresAt).toISOString() },
@@ -2129,6 +3864,8 @@ async function startServer() {
   });
 
   app.post('/api/admin/auth/logout', (req: Request, res: Response) => {
+    const extraToken = cleanString(req.header('x-admin-token'), 200);
+    if (extraToken) adminSessions.delete(extraToken);
     const token = getBearerToken(req);
     if (token) adminSessions.delete(token);
     res.json({ data: { loggedOut: true } });
@@ -2145,7 +3882,7 @@ async function startServer() {
         totalAgents: agents.length,
         activeAgents: agents.filter((a) => a.active !== false).length,
         suspendedAgents: agents.filter((a) => a.active === false).length,
-        adminCount: agents.filter((a) => a.role === 'Admin' && a.active !== false).length,
+        adminCount: agents.filter((a) => (a.role === 'Admin' || a.role === 'Super Admin') && a.active !== false).length,
         totalTeams: teams.length,
         activeShifts: shifts.filter((s) => s.active !== false).length,
         auditCount: audit.length,
@@ -2171,6 +3908,12 @@ async function startServer() {
     for (const role of VALID_ROLES) {
       const src = (incoming as GenericRecord)[role];
       if (!src || typeof src !== 'object') {
+        if (role === 'Super Admin') {
+          const saMap: GenericRecord = {};
+          for (const perm of ALL_PERMISSION_KEYS) saMap[perm] = true;
+          sanitized[role] = saMap;
+          continue;
+        }
         res.status(400).json({ error: `Missing permission map for role "${role}".` });
         return;
       }
@@ -2178,7 +3921,10 @@ async function startServer() {
       for (const perm of ALL_PERMISSION_KEYS) {
         roleMap[perm] = Boolean((src as GenericRecord)[perm]);
       }
-      // Lockout protection: Admin always keeps core admin governance rights
+      // Lockout protection: Super Admin always has all rights; Admin keeps core admin governance rights
+      if (role === 'Super Admin') {
+        for (const perm of ALL_PERMISSION_KEYS) roleMap[perm] = true;
+      }
       if (role === 'Admin') {
         roleMap.manageRbac = true;
         roleMap.manageAgents = true;
@@ -2205,18 +3951,46 @@ async function startServer() {
     const body = (req.body || {}) as GenericRecord;
     const name = cleanString(body.name, 100);
     const email = cleanString(body.email, 180).toLowerCase();
+    const rawUsername = normalizeUsername(body.username);
+    const username = rawUsername || (email ? normalizeUsername(email.split('@')[0]) : '');
     const role = cleanString(body.role, 40) as (typeof VALID_ROLES)[number];
+    const initialPassword = typeof body.initialPassword === 'string' ? body.initialPassword : '';
     if (!name || !isValidEmail(email)) {
-      res.status(400).json({ error: 'Valid name and email address are required.' });
+      res.status(400).json({ error: 'Valid full name and email address are required.' });
+      return;
+    }
+    if (!isValidUsername(username)) {
+      res.status(400).json({ error: 'Username must be 3–48 characters using letters, numbers, dots, underscores, or hyphens.' });
       return;
     }
     if (!VALID_ROLES.includes(role)) {
       res.status(400).json({ error: 'Invalid role specified.' });
       return;
     }
+    // Strict hierarchy enforcement:
+    // - Nobody creates extra Super Admin accounts via API
+    // - Only Super Admin can create Admin accounts
+    // - Admins can only create agent/staff profiles (Support Lead, Senior Agent, Agent, Viewer)
+    if (role === 'Super Admin') {
+      res.status(403).json({ error: 'Super Admin accounts can only be configured on the server.' });
+      return;
+    }
+    if (role === 'Admin' && !isSuperAdminAgent(caller)) {
+      res.status(403).json({ error: 'Only the Super Admin can create Admin accounts. Admins can only create agent profiles.' });
+      return;
+    }
+    const pwErr = validateNewPassword(initialPassword);
+    if (pwErr) {
+      res.status(400).json({ error: `Initial password invalid: ${pwErr}` });
+      return;
+    }
     const agents = getArray('agents');
+    if (agents.some((a) => normalizeUsername(a.username) === username)) {
+      res.status(409).json({ error: `Username "${username}" is already taken.` });
+      return;
+    }
     if (agents.some((a) => String(a.email).toLowerCase() === email)) {
-      res.status(409).json({ error: `An agent with email "${email}" already exists.` });
+      res.status(409).json({ error: `An account with email "${email}" already exists.` });
       return;
     }
     const validDepts = new Set(getArray('departments').map((d) => String(d.id)));
@@ -2228,24 +4002,38 @@ async function startServer() {
       : [];
     const hourlyRate = Math.max(0, Math.min(1000, Number(body.hourlyRate) || 85));
     const maxConcurrentTickets = Math.max(1, Math.min(200, Number(body.maxConcurrentTickets) || 12));
+    const nowIso = new Date().toISOString();
     const newAgent: GenericRecord = {
       id: makeId('ag'),
+      username,
       name,
       email,
       role,
       departmentIds: departmentIds.length ? departmentIds : Array.from(validDepts).slice(0, 1),
-      presence: 'Online',
+      presence: 'Offline',
       hourlyRate,
       active: body.active !== false,
       maxConcurrentTickets,
       skills,
       teamId: cleanString(body.teamId, 80) || undefined,
       shiftLabel: cleanString(body.shiftLabel, 80) || 'Day (09:00–17:00)',
-      lastActiveAt: new Date().toISOString(),
+      lastActiveAt: nowIso,
     };
+    const { salt, hash } = hashPasscode(initialPassword);
+    authUsers.set(String(newAgent.id), {
+      agentId: String(newAgent.id),
+      username,
+      email,
+      salt,
+      hash,
+      mustChangePassword: true,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    });
     setArray('agents', [...agents, newAgent]);
-    appendAdminAudit(caller, `Provisioned ${role} access for ${name}`, email, 'Agents');
-    recordLog('POST', '/api/agents', 201, `Created agent ${name} (${role})`);
+    writeStoreToDiskNow();
+    appendAdminAudit(caller, `Provisioned ${role} account for ${name} (@${username})`, email, 'Agents');
+    recordLog('POST', '/api/agents', 201, `Created ${role} ${name} (@${username})`);
     res.status(201).json({ data: newAgent });
   });
 
@@ -2256,27 +4044,58 @@ async function startServer() {
     const agents = getArray('agents');
     const target = agents.find((a) => String(a.id) === id);
     if (!target) {
-      res.status(404).json({ error: 'Agent not found.' });
+      res.status(404).json({ error: 'Account not found.' });
       return;
     }
     const body = (req.body || {}) as GenericRecord;
+    const callerIsSuper = isSuperAdminAgent(caller);
+    const targetIsSuper = String(target.role) === 'Super Admin';
+    const targetIsAdmin = String(target.role) === 'Admin';
     const nextRole = body.role ? (cleanString(body.role, 40) as (typeof VALID_ROLES)[number]) : (String(target.role) as (typeof VALID_ROLES)[number]);
     if (!VALID_ROLES.includes(nextRole)) {
       res.status(400).json({ error: 'Invalid role specified.' });
       return;
     }
-    const nextActive = typeof body.active === 'boolean' ? body.active : target.active !== false;
-    const activeAdmins = agents.filter((a) => a.role === 'Admin' && a.active !== false);
-    if (
-      target.role === 'Admin' &&
-      target.active !== false &&
-      activeAdmins.length <= 1 &&
-      (nextRole !== 'Admin' || !nextActive)
-    ) {
-      res.status(400).json({ error: 'Cannot demote or suspend the last active Admin.' });
+    // Strict hierarchy checks
+    if (targetIsSuper && !callerIsSuper) {
+      res.status(403).json({ error: 'Only the Super Admin can modify a Super Admin account.' });
       return;
     }
-    if (typeof body.name === 'string' && body.name.trim()) target.name = cleanString(body.name, 100);
+    if (targetIsAdmin && !callerIsSuper && String(target.id) !== String(caller.id)) {
+      res.status(403).json({ error: 'Only the Super Admin can modify Admin accounts.' });
+      return;
+    }
+    if (nextRole === 'Super Admin' && !targetIsSuper) {
+      res.status(403).json({ error: 'Super Admin role cannot be assigned through this panel.' });
+      return;
+    }
+    if (nextRole === 'Admin' && !targetIsAdmin && !callerIsSuper) {
+      res.status(403).json({ error: 'Only the Super Admin can promote accounts to Admin.' });
+      return;
+    }
+    if (targetIsAdmin && nextRole !== 'Admin' && !callerIsSuper) {
+      res.status(403).json({ error: 'Only the Super Admin can change an Admin account role.' });
+      return;
+    }
+    const nextActive = typeof body.active === 'boolean' ? body.active : target.active !== false;
+    if (targetIsSuper && (!nextActive || nextRole !== 'Super Admin')) {
+      res.status(400).json({ error: 'The Super Admin account cannot be demoted or suspended.' });
+      return;
+    }
+    let validatedUsername: string | null = null;
+    if (typeof body.username === 'string' && body.username.trim()) {
+      const nextUsername = normalizeUsername(body.username);
+      if (!isValidUsername(nextUsername)) {
+        res.status(400).json({ error: 'Username must be 3–48 characters using letters, numbers, dots, underscores, or hyphens.' });
+        return;
+      }
+      if (agents.some((a) => String(a.id) !== id && normalizeUsername(a.username) === nextUsername)) {
+        res.status(409).json({ error: `Username "${nextUsername}" is already taken.` });
+        return;
+      }
+      validatedUsername = nextUsername;
+    }
+    let validatedEmail: string | null = null;
     if (typeof body.email === 'string') {
       const nextEmail = cleanString(body.email, 180).toLowerCase();
       if (!isValidEmail(nextEmail)) {
@@ -2284,10 +4103,49 @@ async function startServer() {
         return;
       }
       if (agents.some((a) => String(a.id) !== id && String(a.email).toLowerCase() === nextEmail)) {
-        res.status(409).json({ error: 'Another agent already uses that email address.' });
+        res.status(409).json({ error: 'Another account already uses that email address.' });
         return;
       }
-      target.email = nextEmail;
+      validatedEmail = nextEmail;
+    }
+    if (typeof body.newPassword === 'string' && body.newPassword.length > 0) {
+      const pwErr = validateNewPassword(body.newPassword);
+      if (pwErr) {
+        res.status(400).json({ error: `New password invalid: ${pwErr}` });
+        return;
+      }
+    }
+    if (validatedUsername) {
+      target.username = validatedUsername;
+      const existingCred = authUsers.get(id);
+      if (existingCred) {
+        existingCred.username = validatedUsername;
+        existingCred.updatedAt = new Date().toISOString();
+      }
+    }
+    if (typeof body.name === 'string' && body.name.trim()) target.name = cleanString(body.name, 100);
+    if (validatedEmail) {
+      target.email = validatedEmail;
+      const existingCred = authUsers.get(id);
+      if (existingCred) {
+        existingCred.email = validatedEmail;
+        existingCred.updatedAt = new Date().toISOString();
+      }
+    }
+    if (typeof body.newPassword === 'string' && body.newPassword.length > 0) {
+      const nowIso = new Date().toISOString();
+      const { salt, hash } = hashPasscode(body.newPassword);
+      authUsers.set(id, {
+        agentId: id,
+        username: normalizeUsername(target.username || String(target.email).split('@')[0]),
+        email: String(target.email).toLowerCase(),
+        salt,
+        hash,
+        mustChangePassword: true,
+        createdAt: authUsers.get(id)?.createdAt || nowIso,
+        updatedAt: nowIso,
+      });
+      revokeSessionsForAgent(id);
     }
     target.role = nextRole;
     target.active = nextActive;
@@ -2306,16 +4164,20 @@ async function startServer() {
     }
     if (typeof body.teamId === 'string') target.teamId = cleanString(body.teamId, 80) || undefined;
     if (typeof body.shiftLabel === 'string') target.shiftLabel = cleanString(body.shiftLabel, 80);
-    if (!nextActive) target.presence = 'Offline';
+    if (!nextActive) {
+      target.presence = 'Offline';
+      revokeSessionsForAgent(id);
+    }
 
     setArray('agents', [...agents]);
+    writeStoreToDiskNow();
     appendAdminAudit(
       caller,
-      `Updated agent ${String(target.name)} (Role: ${nextRole}, Status: ${nextActive ? 'Active' : 'Suspended'})`,
+      `Updated account ${String(target.name)} (Role: ${nextRole}, Status: ${nextActive ? 'Active' : 'Suspended'}${body.newPassword ? ', Password reset' : ''})`,
       String(target.email),
       'Agents'
     );
-    recordLog('PATCH', `/api/agents/${id}`, 200, `Updated agent ${String(target.name)}`);
+    recordLog('PATCH', `/api/agents/${id}`, 200, `Updated account ${String(target.name)}`);
     res.json({ data: target });
   });
 
@@ -2326,21 +4188,27 @@ async function startServer() {
     const agents = getArray('agents');
     const target = agents.find((a) => String(a.id) === id);
     if (!target) {
-      res.status(404).json({ error: 'Agent not found.' });
+      res.status(404).json({ error: 'Account not found.' });
       return;
     }
-    const activeAdmins = agents.filter((a) => a.role === 'Admin' && a.active !== false);
-    if (target.role === 'Admin' && target.active !== false && activeAdmins.length <= 1) {
-      res.status(400).json({ error: 'Cannot delete the last active Admin account.' });
+    if (String(target.role) === 'Super Admin') {
+      res.status(403).json({ error: 'The Super Admin account cannot be deleted.' });
+      return;
+    }
+    if (String(target.role) === 'Admin' && !isSuperAdminAgent(caller)) {
+      res.status(403).json({ error: 'Only the Super Admin can delete Admin accounts.' });
       return;
     }
     if (String(target.id) === String(caller.id)) {
-      res.status(400).json({ error: 'You cannot delete the currently active agent account.' });
+      res.status(400).json({ error: 'You cannot delete the currently signed-in account.' });
       return;
     }
+    authUsers.delete(id);
+    revokeSessionsForAgent(id);
     setArray('agents', agents.filter((a) => String(a.id) !== id));
-    appendAdminAudit(caller, `Removed agent access for ${String(target.name)}`, String(target.email), 'Agents');
-    recordLog('DELETE', `/api/agents/${id}`, 200, `Deleted agent ${String(target.name)}`);
+    writeStoreToDiskNow();
+    appendAdminAudit(caller, `Removed account access for ${String(target.name)}`, String(target.email), 'Agents');
+    recordLog('DELETE', `/api/agents/${id}`, 200, `Deleted account ${String(target.name)}`);
     res.json({ data: { deleted: true, id } });
   });
 
@@ -2538,13 +4406,732 @@ async function startServer() {
     res.json({ data: getArray('adminAudit').slice(0, 120) });
   });
 
+  // ---- AI Automation, Tiering, Vector Search & Internal Logs ----
+  app.get('/api/ai/settings', (_req: Request, res: Response) => {
+    const ws = ensureWorkspaceInitialized(res);
+    if (!ws) return;
+    const vectorIndex = getArray('vectorIndex');
+    const kbVectors = vectorIndex.filter((v) => v.kind === 'kb').length;
+    const ticketVectors = vectorIndex.filter((v) => v.kind === 'ticket').length;
+    res.json({
+      data: {
+        settings: getAiSettings(ws),
+        apiKeyConfigured: Boolean((process.env.GEMINI_API_KEY || '').trim()),
+        kbVectors,
+        ticketVectors,
+        totalVectors: vectorIndex.length,
+      },
+    });
+  });
+
+  app.put('/api/ai/settings', (req: Request, res: Response) => {
+    const caller = requirePermission(req, res, 'manageAutomations', false);
+    if (!caller) return;
+    const ws = ensureWorkspaceInitialized(res);
+    if (!ws) return;
+    const body = (req.body || {}) as GenericRecord;
+    const current = getAiSettings(ws);
+    const mode = body.mode === 'ai_powered' || body.mode === 'manual' ? body.mode : current.mode;
+    const enabledChannels = Array.isArray(body.enabledChannels)
+      ? body.enabledChannels
+          .map(String)
+          .filter((c) => VALID_CHANNELS.includes(c as (typeof VALID_CHANNELS)[number]))
+      : (current.enabledChannels as string[]);
+
+    const next: GenericRecord = {
+      enabled: typeof body.enabled === 'boolean' ? body.enabled : Boolean(current.enabled),
+      mode,
+      enabledChannels,
+      autoResolveTier1:
+        typeof body.autoResolveTier1 === 'boolean' ? body.autoResolveTier1 : Boolean(current.autoResolveTier1),
+      minConfidenceTier1: Math.max(
+        0.5,
+        Math.min(0.99, Number(body.minConfidenceTier1 ?? current.minConfidenceTier1) || 0.8)
+      ),
+      autoCreateTier2Ticket:
+        typeof body.autoCreateTier2Ticket === 'boolean'
+          ? body.autoCreateTier2Ticket
+          : current.autoCreateTier2Ticket !== false,
+      autoMergeEnabled:
+        typeof body.autoMergeEnabled === 'boolean' ? body.autoMergeEnabled : current.autoMergeEnabled !== false,
+      mergeSimilarityThreshold: Math.max(
+        0.65,
+        Math.min(0.98, Number(body.mergeSimilarityThreshold ?? current.mergeSimilarityThreshold) || 0.84)
+      ),
+      autoVectorizeKb:
+        typeof body.autoVectorizeKb === 'boolean' ? body.autoVectorizeKb : current.autoVectorizeKb !== false,
+      autoVectorizeTickets:
+        typeof body.autoVectorizeTickets === 'boolean'
+          ? body.autoVectorizeTickets
+          : current.autoVectorizeTickets !== false,
+      lastVectorizedAt: current.lastVectorizedAt,
+    };
+    ws.aiSettings = next;
+    appendAdminAudit(
+      caller,
+      `Updated AI Automation (${next.enabled ? String(next.mode) : 'disabled'})`,
+      'AI Automation Settings',
+      'System'
+    );
+    recordLog('PUT', '/api/ai/settings', 200, `AI mode: ${next.enabled ? String(next.mode) : 'off'}`);
+    schedulePersist();
+    res.json({ data: { settings: next, apiKeyConfigured: Boolean((process.env.GEMINI_API_KEY || '').trim()) } });
+  });
+
+  app.post('/api/ai/vectorize', async (req: Request, res: Response) => {
+    const caller = requirePermission(req, res, 'manageAutomations', false);
+    if (!caller) return;
+    const ws = ensureWorkspaceInitialized(res);
+    if (!ws) return;
+    try {
+      const stats = await vectorizeWorkspace(ws);
+      recordLog('POST', '/api/ai/vectorize', 200, `Indexed ${stats.kbCount} KB & ${stats.ticketCount} tickets`);
+      res.json({ data: stats });
+    } catch (err) {
+      const status = (err as { status?: number })?.status || 502;
+      const message = err instanceof Error ? err.message : 'Failed to build vector index';
+      recordLog('POST', '/api/ai/vectorize', status, `Vectorize failed: ${message.slice(0, 80)}`);
+      res.status(status).json({ error: message });
+    }
+  });
+
+  app.post('/api/ai/analyze', async (req: Request, res: Response) => {
+    const caller = requirePermission(req, res, 'viewTickets', false);
+    if (!caller) return;
+    const ws = ensureWorkspaceInitialized(res);
+    if (!ws) return;
+    const body = (req.body || {}) as GenericRecord;
+    const ticketId = cleanString(body.ticketId, 100);
+    if (!ticketId) {
+      res.status(400).json({ error: 'ticketId is required' });
+      return;
+    }
+    try {
+      const result = await analyzeTicketWithGemini(ws, ticketId, {
+        applyAutomation: Boolean(body.applyAutomation),
+        actorName: String(caller.name || 'Support Agent'),
+        actorId: String(caller.id || ''),
+      });
+      recordLog(
+        'POST',
+        '/api/ai/analyze',
+        200,
+        `AI analyzed ${ticketId} -> ${String(result.analysis.tier)}${result.mergedIntoTicketId ? ' (auto-merged)' : ''}`
+      );
+      res.json({ data: result });
+    } catch (err) {
+      const status = (err as { status?: number })?.status || 502;
+      const message = err instanceof Error ? err.message : 'AI analysis failed';
+      recordLog('POST', '/api/ai/analyze', status, `AI analyze failed: ${message.slice(0, 80)}`);
+      res.status(status).json({ error: message });
+    }
+  });
+
+  app.post('/api/ai/tickets/:id/approve', async (req: Request, res: Response) => {
+    const caller = requirePermission(req, res, 'replyTickets', false);
+    if (!caller) return;
+    if (!ensureWorkspaceInitialized(res)) return;
+    const ticketId = cleanString(req.params.id, 120);
+    const tickets = getArray('tickets');
+    const idx = tickets.findIndex((t) => t.id === ticketId && !t.deleted);
+    if (idx === -1) {
+      res.status(404).json({ error: 'Ticket not found' });
+      return;
+    }
+    const body = (req.body || {}) as GenericRecord;
+    const ticket = tickets[idx];
+    const replyText = cleanString(body.body || ticket.aiRecommendedResponse, 8000);
+    if (!replyText) {
+      res.status(400).json({ error: 'No recommended response text available to approve' });
+      return;
+    }
+    const nowIso = new Date().toISOString();
+    const nextStatus =
+      body.setStatus && VALID_STATUSES.includes(String(body.setStatus) as (typeof VALID_STATUSES)[number])
+        ? String(body.setStatus)
+        : String(ticket.status);
+    const messages = Array.isArray(ticket.messages) ? [...(ticket.messages as GenericRecord[])] : [];
+    messages.push({
+      id: makeId('msg'),
+      authorType: 'agent',
+      authorName: String(caller.name || 'Support Agent'),
+      authorEmail: cleanString(caller.email, 254) || undefined,
+      channel: ticket.channel,
+      body: replyText,
+      timestamp: nowIso,
+    });
+    const hist = Array.isArray(ticket.history) ? [...(ticket.history as GenericRecord[])] : [];
+    hist.push({
+      id: makeId('hist'),
+      actor: String(caller.name || 'Support Agent'),
+      action: `Approved & sent AI ${String(ticket.aiTier || 'Tier 2')} draft response`,
+      timestamp: nowIso,
+    });
+    tickets[idx] = {
+      ...ticket,
+      status: nextStatus,
+      messages,
+      history: hist,
+      updatedAt: nowIso,
+      firstRespondedAt: ticket.firstRespondedAt || nowIso,
+      resolvedAt:
+        (nextStatus === 'Resolved' || nextStatus === 'Closed') && !ticket.resolvedAt ? nowIso : ticket.resolvedAt,
+      aiPendingApproval: false,
+      aiStatus: 'analyzed',
+      aiResolved: nextStatus === 'Resolved' ? true : Boolean(ticket.aiResolved),
+      aiResolvedAt: nextStatus === 'Resolved' && !ticket.aiResolvedAt ? nowIso : ticket.aiResolvedAt,
+    };
+    setArray('tickets', tickets);
+    const delivery = await dispatchExternalChannelReply(tickets[idx], replyText);
+    appendInternalLog(ticketId, {
+      actorType: 'agent',
+      actorId: String(caller.id || ''),
+      actorName: String(caller.name || 'Support Agent'),
+      action: `Approved & sent AI draft (${delivery})`,
+      details: `Reviewed and approved ${String(ticket.aiTier || 'Tier 2')} KB-grounded reply via ${String(ticket.channel || 'Chat')}${nextStatus !== ticket.status ? ` (status → ${nextStatus})` : ''}.`,
+      tier: ticket.aiTier ? String(ticket.aiTier) : undefined,
+      confidence: typeof ticket.aiConfidence === 'number' ? ticket.aiConfidence : undefined,
+    });
+    recordLog('POST', `/api/ai/tickets/${ticketId}/approve`, 200, `Approved AI draft on #${String(ticket.ticketNumber)} (${delivery})`);
+    schedulePersist();
+    res.json({ data: getArray('tickets').find((t) => t.id === ticketId), delivery });
+  });
+
+  app.post('/api/ai/tickets/:id/reject', (req: Request, res: Response) => {
+    const caller = requirePermission(req, res, 'replyTickets', false);
+    if (!caller) return;
+    if (!ensureWorkspaceInitialized(res)) return;
+    const ticketId = cleanString(req.params.id, 120);
+    const tickets = getArray('tickets');
+    const idx = tickets.findIndex((t) => t.id === ticketId && !t.deleted);
+    if (idx === -1) {
+      res.status(404).json({ error: 'Ticket not found' });
+      return;
+    }
+    const body = (req.body || {}) as GenericRecord;
+    const reason = cleanString(body.reason, 500) || 'Rejected AI draft and handed off to human handling.';
+    const nowIso = new Date().toISOString();
+    const ticket = tickets[idx];
+    const hist = Array.isArray(ticket.history) ? [...(ticket.history as GenericRecord[])] : [];
+    hist.push({
+      id: makeId('hist'),
+      actor: String(caller.name || 'Support Agent'),
+      action: `Rejected AI draft — moved to human handling`,
+      timestamp: nowIso,
+    });
+    tickets[idx] = {
+      ...ticket,
+      aiPendingApproval: false,
+      aiStatus: 'human_handoff',
+      aiTier: 'Tier 3',
+      updatedAt: nowIso,
+      history: hist,
+    };
+    setArray('tickets', tickets);
+    appendInternalLog(ticketId, {
+      actorType: 'agent',
+      actorId: String(caller.id || ''),
+      actorName: String(caller.name || 'Support Agent'),
+      action: 'Rejected AI draft → Human Handling',
+      details: reason,
+      tier: 'Tier 3',
+    });
+    recordLog('POST', `/api/ai/tickets/${ticketId}/reject`, 200, `Rejected AI draft on #${String(ticket.ticketNumber)}`);
+    schedulePersist();
+    res.json({ data: getArray('tickets').find((t) => t.id === ticketId) });
+  });
+
+  app.post('/api/ai/tickets/:id/auto-resolve', async (req: Request, res: Response) => {
+    const caller = requirePermission(req, res, 'replyTickets', false);
+    if (!caller) return;
+    if (!ensureWorkspaceInitialized(res)) return;
+    const ticketId = cleanString(req.params.id, 120);
+    const tickets = getArray('tickets');
+    const idx = tickets.findIndex((t) => t.id === ticketId && !t.deleted);
+    if (idx === -1) {
+      res.status(404).json({ error: 'Ticket not found' });
+      return;
+    }
+    const ticket = tickets[idx];
+    const body = (req.body || {}) as GenericRecord;
+    const replyText = cleanString(body.body || ticket.aiRecommendedResponse, 8000);
+    if (!replyText) {
+      res.status(400).json({ error: 'Run AI analysis first so a KB-grounded response is available.' });
+      return;
+    }
+    const nowIso = new Date().toISOString();
+    const messages = Array.isArray(ticket.messages) ? [...(ticket.messages as GenericRecord[])] : [];
+    messages.push({
+      id: makeId('msg'),
+      authorType: 'agent',
+      authorName: 'iDesk AI Assistant',
+      channel: ticket.channel,
+      body: replyText,
+      timestamp: nowIso,
+    });
+    const hist = Array.isArray(ticket.history) ? [...(ticket.history as GenericRecord[])] : [];
+    hist.push({
+      id: makeId('hist'),
+      actor: 'iDesk AI Assistant',
+      action: `AI auto-resolved ticket (triggered by ${String(caller.name || 'Agent')})`,
+      timestamp: nowIso,
+    });
+    const tags = Array.isArray(ticket.tags) ? [...(ticket.tags as string[])] : [];
+    if (!tags.includes('ai-resolved')) tags.push('ai-resolved');
+    tickets[idx] = {
+      ...ticket,
+      status: 'Resolved',
+      tags,
+      messages,
+      history: hist,
+      updatedAt: nowIso,
+      firstRespondedAt: ticket.firstRespondedAt || nowIso,
+      resolvedAt: ticket.resolvedAt || nowIso,
+      aiTier: ticket.aiTier || 'Tier 1',
+      aiStatus: 'auto_resolved',
+      aiResolved: true,
+      aiResolvedAt: nowIso,
+      aiPendingApproval: false,
+    };
+    setArray('tickets', tickets);
+    const delivery = await dispatchExternalChannelReply(tickets[idx], replyText);
+    appendInternalLog(ticketId, {
+      actorType: 'ai',
+      actorId: String(caller.id || ''),
+      actorName: 'iDesk AI Assistant',
+      action: `AI Auto-Resolved ticket (${delivery})`,
+      details: `KB-grounded response sent and ticket resolved. Initiated by ${String(caller.name || 'Support Agent')}.`,
+      tier: String(ticket.aiTier || 'Tier 1'),
+      confidence: typeof ticket.aiConfidence === 'number' ? ticket.aiConfidence : undefined,
+    });
+    recordLog('POST', `/api/ai/tickets/${ticketId}/auto-resolve`, 200, `AI resolved #${String(ticket.ticketNumber)} (${delivery})`);
+    schedulePersist();
+    res.json({ data: getArray('tickets').find((t) => t.id === ticketId), delivery });
+  });
+
+  app.get('/api/ai/stats', (_req: Request, res: Response) => {
+    const ws = ensureWorkspaceInitialized(res);
+    if (!ws) return;
+    const allTickets = getArray('tickets');
+    const live = allTickets.filter((t) => !t.deleted && !t.spam);
+    const vectorIndex = getArray('vectorIndex');
+    const internalLogs = getArray('internalLogs');
+    res.json({
+      data: {
+        settings: getAiSettings(ws),
+        apiKeyConfigured: Boolean((process.env.GEMINI_API_KEY || '').trim()),
+        totalLiveTickets: live.length,
+        triagedCount: live.filter((t) => Boolean(t.aiTier)).length,
+        tier1Count: live.filter((t) => t.aiTier === 'Tier 1').length,
+        tier2Count: live.filter((t) => t.aiTier === 'Tier 2').length,
+        tier3Count: live.filter((t) => t.aiTier === 'Tier 3').length,
+        aiResolvedCount: live.filter((t) => Boolean(t.aiResolved)).length,
+        pendingApprovalCount: live.filter(
+          (t) => Boolean(t.aiPendingApproval) && t.status !== 'Resolved' && t.status !== 'Closed'
+        ).length,
+        mergedCasesCount: allTickets.filter((t) => Boolean(t.mergedIntoId)).length,
+        kbVectors: vectorIndex.filter((v) => v.kind === 'kb').length,
+        ticketVectors: vectorIndex.filter((v) => v.kind === 'ticket').length,
+        recentLogs: internalLogs.slice(0, 20),
+      },
+    });
+  });
+
+  app.post('/api/ai/kb/organize', async (req: Request, res: Response) => {
+    const ws = ensureWorkspaceInitialized(res);
+    if (!ws) return;
+    const caller = getCallerAgent(req);
+    if (!caller || caller.active === false) {
+      res.status(403).json({ error: 'Active agent account required for this action.' });
+      return;
+    }
+    if (
+      !serverAgentHasPermission(caller, 'manageKb') &&
+      !serverAgentHasPermission(caller, 'manageAutomations')
+    ) {
+      res.status(403).json({
+        error: 'Permission denied: managing Knowledge Base or AI automations is required.',
+      });
+      return;
+    }
+
+    const body = (req.body || {}) as GenericRecord;
+    const rawText = cleanString(body.rawText, 60000);
+    const instructions = cleanString(body.instructions, 1000);
+    const defaultCategory = cleanString(body.defaultCategory, 80);
+    const defaultStatus = ['Published', 'Review', 'Draft'].includes(String(body.defaultStatus))
+      ? String(body.defaultStatus)
+      : 'Draft';
+    const defaultVisibility =
+      body.defaultVisibility === 'Agents Only' ? 'Agents Only' : 'All Users';
+    const allowedStyles: Record<string, string> = {
+      auto: 'Auto-Organize: determine the clearest structure and split long documents into multiple focused, self-contained Knowledge Base articles.',
+      sop: 'Standard SOP Template: structure each article with sections for Overview, Prerequisites, Step-by-Step Procedure, Verification, and Escalation.',
+      troubleshooting:
+        'Troubleshooting Runbook Template: structure each article with Symptom, Likely Root Cause, Quick Fix, Advanced Resolution, and Prevention.',
+      faq: 'FAQ Collection Template: split content into concise, standalone Q&A articles optimized for Tier 1 AI auto-resolution.',
+      help_guide:
+        'Customer Help Guide Template: clear, friendly step-by-step instructions written for end users.',
+    };
+    const styleKey = allowedStyles[String(body.templateStyle)] ? String(body.templateStyle) : 'auto';
+
+    const fileObj =
+      body.file && typeof body.file === 'object' && !Array.isArray(body.file)
+        ? (body.file as GenericRecord)
+        : null;
+
+    const ALLOWED_MIME_TYPES = new Set([
+      'application/pdf',
+      'text/plain',
+      'text/markdown',
+      'text/csv',
+      'application/json',
+      'text/html',
+    ]);
+
+    let fileName = '';
+    let mimeType = '';
+    let pdfBase64 = '';
+    let decodedFileText = '';
+
+    if (fileObj) {
+      fileName = cleanString(fileObj.name, 160) || 'uploaded-document';
+      const rawMime = cleanString(fileObj.mimeType, 100).toLowerCase();
+      // Normalize common file extension fallbacks cleanly
+      if (rawMime && ALLOWED_MIME_TYPES.has(rawMime)) {
+        mimeType = rawMime;
+      } else if (/\.pdf$/i.test(fileName)) {
+        mimeType = 'application/pdf';
+      } else if (/\.md$/i.test(fileName)) {
+        mimeType = 'text/markdown';
+      } else if (/\.csv$/i.test(fileName)) {
+        mimeType = 'text/csv';
+      } else if (/\.json$/i.test(fileName)) {
+        mimeType = 'application/json';
+      } else if (/\.html?$/i.test(fileName)) {
+        mimeType = 'text/html';
+      } else if (/\.txt$/i.test(fileName)) {
+        mimeType = 'text/plain';
+      } else {
+        res.status(400).json({
+          error:
+            'Unsupported file type. Upload PDF, TXT, Markdown (.md), CSV, JSON, or HTML files.',
+        });
+        return;
+      }
+
+      const rawBase64 = cleanString(fileObj.base64, 12_000_000);
+      const base64Clean = rawBase64.replace(/^data:[^;]+;base64,/, '').replace(/\s+/g, '');
+      if (!base64Clean) {
+        res.status(400).json({ error: 'Uploaded file appears to be empty.' });
+        return;
+      }
+      const buffer = Buffer.from(base64Clean, 'base64');
+      const MAX_BYTES = 6 * 1024 * 1024;
+      if (buffer.length === 0) {
+        res.status(400).json({ error: 'Uploaded file content could not be decoded.' });
+        return;
+      }
+      if (buffer.length > MAX_BYTES) {
+        res.status(413).json({ error: 'File exceeds the 6 MB maximum size.' });
+        return;
+      }
+      if (mimeType === 'application/pdf') {
+        if (buffer.slice(0, 5).toString('ascii') !== '%PDF-') {
+          res.status(400).json({ error: 'Invalid PDF file header.' });
+          return;
+        }
+        pdfBase64 = buffer.toString('base64');
+      } else {
+        decodedFileText = buffer.toString('utf8').slice(0, 60000);
+      }
+    }
+
+    if (!rawText && !pdfBase64 && !decodedFileText) {
+      res.status(400).json({
+        error: 'Upload a file (PDF, TXT, MD, CSV, JSON, HTML) or paste source text to organize.',
+      });
+      return;
+    }
+
+    const existingArticles = getArray('articles');
+    const existingCategories = Array.from(
+      new Set(existingArticles.map((a) => cleanString(a.category, 80)).filter(Boolean))
+    );
+    const existingSummary =
+      existingArticles
+        .slice(0, 20)
+        .map((a) => `- ${cleanString(a.kbCode, 20) || String(a.id)}: ${cleanString(a.title, 120)} (${cleanString(a.category, 60)})`)
+        .join('\n') || 'None yet.';
+
+    const promptLines = [
+      `TEMPLATE STYLE:\n${allowedStyles[styleKey]}`,
+      defaultCategory ? `DEFAULT CATEGORY PREFERENCE: ${defaultCategory}` : '',
+      `DEFAULT STATUS: ${defaultStatus}`,
+      `DEFAULT VISIBILITY: ${defaultVisibility}`,
+      instructions ? `ADDITIONAL ORGANIZER INSTRUCTIONS:\n${instructions}` : '',
+      `EXISTING KB CATEGORIES:\n${existingCategories.join(', ') || 'General, Account, Billing, Technical, Security & Access, Integrations & API'}`,
+      `EXISTING KB ARTICLES (avoid duplicating identical titles):\n${existingSummary}`,
+      fileName ? `SOURCE FILE NAME: ${fileName} (${mimeType})` : '',
+      decodedFileText ? `UPLOADED FILE CONTENT:\n${decodedFileText}` : '',
+      rawText ? `PASTED SOURCE TEXT:\n${rawText}` : '',
+      'Extract, clean up, and organize the content into 1 to 8 well-structured, ready-to-publish Knowledge Base article templates. Use clean plain-text formatting with clear numbered steps and section headings (no raw HTML).',
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+
+    const schema = {
+      type: 'object',
+      properties: {
+        sourceSummary: {
+          type: 'string',
+          description: 'Short 1-2 sentence summary of what was parsed and how it was organized.',
+        },
+        detectedTopic: {
+          type: 'string',
+          description: 'Main topic or product area detected from the source.',
+        },
+        articles: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              title: { type: 'string', description: 'Clear, searchable article title (max 110 chars).' },
+              category: { type: 'string', description: 'Best matching Knowledge Base category.' },
+              summary: { type: 'string', description: 'Concise 1-2 sentence summary for search and AI retrieval.' },
+              body: { type: 'string', description: 'Structured, clean plain-text KB body following the requested template style.' },
+              tags: {
+                type: 'array',
+                items: { type: 'string' },
+                description: '3 to 6 concise lowercase keyword tags.',
+              },
+              visibility: {
+                type: 'string',
+                enum: ['All Users', 'Agents Only'],
+                description: 'All Users for public help guides; Agents Only for internal runbooks or escalations.',
+              },
+              templateType: {
+                type: 'string',
+                description: 'Short label like SOP, Runbook, FAQ, or Help Guide.',
+              },
+              recommendedTier: {
+                type: 'string',
+                enum: ['Tier 1', 'Tier 2', 'Tier 3'],
+                description: 'Which support tier this article best supports.',
+              },
+            },
+            required: ['title', 'category', 'summary', 'body', 'tags', 'visibility', 'templateType', 'recommendedTier'],
+          },
+        },
+      },
+      required: ['sourceSummary', 'detectedTopic', 'articles'],
+    };
+
+    try {
+      const ai = getAiClient();
+      const inputBlocks: Array<Record<string, unknown>> = [];
+      if (pdfBase64) {
+        inputBlocks.push({
+          type: 'document',
+          mime_type: 'application/pdf',
+          data: pdfBase64,
+        });
+      }
+      inputBlocks.push({ type: 'text', text: promptLines });
+
+      const interaction = await ai.interactions.create({
+        model: 'gemini-helium',
+        store: false,
+        system_instruction:
+          'You are an enterprise Knowledge Base architect for iDesk. Parse uploaded files, PDFs, SOPs, FAQs, and raw notes accurately. Never invent facts, credentials, URLs, or policies absent from the source material. Produce clean, well-organized, ready-to-preview Knowledge Base article templates.',
+        input: inputBlocks as never,
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema,
+        },
+      });
+
+      const outText = (interaction.output_text || '').trim();
+      if (!outText) {
+        res.status(502).json({ error: 'AI parser returned an empty response.' });
+        return;
+      }
+      let parsed: GenericRecord;
+      try {
+        parsed = JSON.parse(outText) as GenericRecord;
+      } catch {
+        res.status(502).json({ error: 'AI parser returned invalid JSON. Please try again.' });
+        return;
+      }
+
+      const rawArticles = Array.isArray(parsed.articles) ? parsed.articles : [];
+      if (rawArticles.length === 0) {
+        res.status(422).json({
+          error: 'Could not extract any Knowledge Base templates from that source. Try adding clearer text.',
+        });
+        return;
+      }
+
+      const normalized = rawArticles.slice(0, 12).map((item) => {
+        const rec = (item || {}) as GenericRecord;
+        const vis =
+          rec.visibility === 'Agents Only' || rec.visibility === 'All Users'
+            ? String(rec.visibility)
+            : defaultVisibility;
+        const tier = VALID_AI_TIERS.includes(String(rec.recommendedTier) as (typeof VALID_AI_TIERS)[number])
+          ? String(rec.recommendedTier)
+          : 'Tier 1';
+        const tags = Array.isArray(rec.tags)
+          ? Array.from(
+              new Set(
+                rec.tags
+                  .map((t) => cleanString(t, 40).toLowerCase())
+                  .filter(Boolean)
+                  .slice(0, 8)
+              )
+            )
+          : [];
+        return {
+          title: cleanString(rec.title, 180) || 'Untitled KB Template',
+          category: cleanString(rec.category, 80) || defaultCategory || 'General',
+          summary: cleanString(rec.summary, 400) || '',
+          body: cleanString(rec.body, 20000) || '',
+          tags,
+          status: defaultStatus,
+          visibility: vis,
+          templateType: cleanString(rec.templateType, 40) || 'Template',
+          recommendedTier: tier,
+        };
+      });
+
+      recordLog(
+        'POST',
+        '/api/ai/kb/organize',
+        200,
+        `Organized ${normalized.length} KB template(s)${fileName ? ` from ${fileName}` : ''}`
+      );
+      res.json({
+        data: {
+          sourceSummary: cleanString(parsed.sourceSummary, 500) || 'Source content parsed into KB templates.',
+          detectedTopic: cleanString(parsed.detectedTopic, 100) || 'General',
+          articles: normalized,
+        },
+      });
+    } catch (err) {
+      const status =
+        typeof (err as { status?: number })?.status === 'number'
+          ? (err as { status: number }).status
+          : 502;
+      const message =
+        err instanceof Error ? err.message : 'Could not organize KB templates with AI right now.';
+      recordLog('POST', '/api/ai/kb/organize', status, message);
+      res.status(status).json({ error: message });
+    }
+  });
+
+  app.get('/api/ai/similar', async (req: Request, res: Response) => {
+    const ws = ensureWorkspaceInitialized(res);
+    if (!ws) return;
+    const ticketId = cleanString(req.query.ticketId, 100);
+    const queryText = cleanString(req.query.q, 2000);
+    const customerId = cleanString(req.query.customerId, 100) || undefined;
+    const vectorIndex = getArray('vectorIndex');
+    if (vectorIndex.length === 0) {
+      res.json({ data: { indexed: false, matches: [] } });
+      return;
+    }
+    try {
+      let queryVec: number[] | null = null;
+      if (ticketId) {
+        const stored = vectorIndex.find((v) => v.kind === 'ticket' && v.refId === ticketId);
+        if (stored && Array.isArray(stored.embedding)) {
+          queryVec = stored.embedding as number[];
+        }
+      }
+      if (!queryVec && queryText) {
+        const [embedded] = await embedTextsBatch([queryText]);
+        queryVec = embedded;
+      } else if (!queryVec && ticketId) {
+        const tk = getArray('tickets').find((t) => t.id === ticketId);
+        if (tk) {
+          const cust = getArray('customers').find((c) => c.id === tk.customerId);
+          const [embedded] = await embedTextsBatch([buildTicketVectorText(tk, cust)]);
+          queryVec = embedded;
+          upsertTicketVector(tk, cust, embedded);
+        }
+      }
+      if (!queryVec) {
+        res.status(400).json({ error: 'Provide ticketId or q query text' });
+        return;
+      }
+      const tickets = getArray('tickets');
+      const ranked = getRankedVectorMatches(queryVec, 'ticket', {
+        excludeRefId: ticketId || undefined,
+        customerId,
+        topK: 8,
+      });
+      const matches = ranked
+        .map((m) => {
+          const t = tickets.find((tk) => tk.id === m.refId && !tk.deleted);
+          if (!t) return null;
+          return {
+            ticketId: t.id,
+            ticketNumber: t.ticketNumber,
+            subject: t.subject,
+            status: t.status,
+            channel: t.channel,
+            customerId: t.customerId,
+            score: Number(m.score.toFixed(3)),
+            aiTier: t.aiTier,
+            aiResolved: Boolean(t.aiResolved),
+          };
+        })
+        .filter(Boolean);
+      res.json({ data: { indexed: true, matches } });
+    } catch (err) {
+      const status = (err as { status?: number })?.status || 502;
+      const message = err instanceof Error ? err.message : 'Similarity lookup failed';
+      res.status(status).json({ error: message });
+    }
+  });
+
+  app.post('/api/ai/merge', (req: Request, res: Response) => {
+    const caller = requirePermission(req, res, 'mergeTickets', false);
+    if (!caller) return;
+    if (!ensureWorkspaceInitialized(res)) return;
+    const body = (req.body || {}) as GenericRecord;
+    const targetTicketId = cleanString(body.targetTicketId, 100);
+    const sourceTicketIds = Array.isArray(body.sourceTicketIds) ? body.sourceTicketIds.map(String) : [];
+    const reason = cleanString(body.reason, 400);
+    if (!targetTicketId || sourceTicketIds.length === 0) {
+      res.status(400).json({ error: 'targetTicketId and sourceTicketIds are required' });
+      return;
+    }
+    try {
+      const merged = mergeTicketsServer(targetTicketId, sourceTicketIds, {
+        actorType: 'agent',
+        actorId: String(caller.id || ''),
+        actorName: String(caller.name || 'Support Agent'),
+        reason: reason || 'Merged matching vector-detected duplicate case',
+      });
+      recordLog('POST', '/api/ai/merge', 200, `Merged ${sourceTicketIds.length} ticket(s) into #${String(merged.ticketNumber)}`);
+      res.json({ data: merged });
+    } catch (err) {
+      const status = (err as { status?: number })?.status || 400;
+      const message = err instanceof Error ? err.message : 'Merge failed';
+      res.status(status).json({ error: message });
+    }
+  });
+
   // ---- Server Activity Log ----
   app.get('/api/activity-log', (_req: Request, res: Response) => {
     res.json({ data: activityLog.slice(0, 60) });
   });
 
-  // Backwards-compatible record action API from the original iDesk artifact
+  // Backwards-compatible record action API (requires authenticated session)
   app.post('/actions', (req: Request, res: Response) => {
+    if (!requireAuth(req, res)) return;
     const { action, args = {} } = (req.body || {}) as {
       action?: string;
       args?: Record<string, unknown>;
