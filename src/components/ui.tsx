@@ -180,6 +180,7 @@ export function Modal({
   subtitle,
   children,
   maxWidth = 'max-w-xl',
+  fullScreen = false,
 }: {
   open: boolean;
   onClose: () => void;
@@ -187,6 +188,7 @@ export function Modal({
   subtitle?: string;
   children: React.ReactNode;
   maxWidth?: string;
+  fullScreen?: boolean;
 }) {
   useEffect(() => {
     if (!open) return;
@@ -200,7 +202,7 @@ export function Modal({
   if (!open) return null;
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-3 backdrop-blur-[1px] sm:p-4"
+      className={`fixed inset-0 z-50 flex items-center justify-center bg-black/45 ${fullScreen ? "p-0" : "p-3 backdrop-blur-[1px] sm:p-4"}`}
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
@@ -209,7 +211,7 @@ export function Modal({
         role="dialog"
         aria-modal="true"
         aria-label={title}
-        className={`animate-enter flex max-h-[92dvh] w-full flex-col overflow-hidden rounded-xl border border-[var(--line)] bg-[var(--surface)] shadow-2xl ${maxWidth}`}
+        className={`animate-enter flex w-full flex-col overflow-hidden border border-[var(--line)] bg-[var(--surface)] shadow-2xl ${fullScreen ? "h-[100dvh] max-h-[100dvh] max-w-none rounded-none" : `max-h-[92dvh] rounded-xl ${maxWidth}`}`}
       >
         <div className="flex items-start justify-between gap-4 border-b border-[var(--line)] px-4 py-3.5 sm:px-5 sm:py-4">
           <div className="min-w-0">
@@ -225,7 +227,7 @@ export function Modal({
             <X className="h-4 w-4" />
           </button>
         </div>
-        <div className="overflow-y-auto px-4 py-4 sm:px-5">{children}</div>
+        <div className={`min-h-0 flex-1 overflow-y-auto px-4 py-4 sm:px-5 ${fullScreen ? "sm:px-8 sm:py-7" : ""}`}>{children}</div>
       </div>
     </div>
   );
