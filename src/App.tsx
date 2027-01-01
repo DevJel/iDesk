@@ -38,7 +38,7 @@ function WorkspaceApp() {
   const [portalOpen, setPortalOpen] = useState(false);
   const [portalChannel, setPortalChannel] = useState<PortalTab>('Chat');
   const [defaultCustomerId, setDefaultCustomerId] = useState<string | undefined>(undefined);
-  const isPublicSupportRoute = window.location.pathname.replace(/\\/+$/, '') === '/support';
+  const isPublicSupportRoute = window.location.pathname.replace(/\/+$/, '') === '/support';
 
   useEffect(() => {
     if (!isAuthenticated || mustChangePassword) return;
