@@ -20,11 +20,13 @@ export function PublicPortalModal({
   onClose,
   defaultChannel = 'Chat',
   onOpenInbox,
+  fullPage = false,
 }: {
   open: boolean;
   onClose: () => void;
   defaultChannel?: PortalTab;
   onOpenInbox?: (ticketId: string) => void;
+  fullPage?: boolean;
 }) {
   const { state, sendInboundMessage, notify } = useWorkspace();
   const [channel, setChannel] = useState<PortalTab>(defaultChannel);
@@ -249,11 +251,19 @@ export function PublicPortalModal({
     <Modal
       open={open}
       onClose={onClose}
-      title="Public Customer Support Portal"
+      title="iDesk Support Center"
       subtitle="Submit a live chat, email ticket, or message via WhatsApp, Messenger, or Instagram. Every request routes directly into the unified iDesk inbox."
-      maxWidth="max-w-2xl"
+      maxWidth="max-w-5xl"
+      fullScreen={fullPage}
     >
-      <div className="space-y-4">
+      <div className={fullPage ? "mx-auto w-full max-w-5xl space-y-5" : "space-y-4"}>
+        {fullPage && (
+          <div className="rounded-2xl border border-[var(--line)] bg-[var(--bg)] px-5 py-6 sm:px-7">
+            <div className="text-[10px] font-semibold uppercase tracking-[0.18em] text-[var(--ink-3)]">Customer service · Ticketing · Live support</div>
+            <h1 className="mt-2 text-2xl font-bold tracking-tight text-[var(--ink)] sm:text-3xl">How can we help?</h1>
+            <p className="mt-2 max-w-2xl text-sm leading-relaxed text-[var(--ink-2)]">Submit a support request and our team will follow up through your selected channel. Your request is routed into the iDesk agent workspace.</p>
+          </div>
+        )}
         {formError && (
           <InlineAlert tone="error" message={formError} onDismiss={() => setFormError(null)} />
         )}
@@ -294,9 +304,9 @@ export function PublicPortalModal({
             <span>
               {channel === 'Chat' && (state.channels.chatWidgetGreeting || 'Chat live with our team.')}
               {channel === 'Email' && `Sends directly to ${state.channels.emailSupportAddress}`}
-              {channel === 'WhatsApp' && `WhatsApp Business: ${state.channels.whatsappNumber || '+1 (415) 555-0198'}`}
-              {channel === 'Messenger' && `Facebook Page: ${state.channels.messengerPageName || 'iDesk Support'}`}
-              {channel === 'Instagram' && `Instagram Direct: ${state.channels.instagramHandle || '@idesk.support'}`}
+              {channel === 'WhatsApp' && `WhatsApp Business: ${state.channels.whatsappNumber || 'Not configured'}`}
+              {channel === 'Messenger' && `Facebook Page: ${state.channels.messengerPageName || 'Not configured'}`}
+              {channel === 'Instagram' && `Instagram Direct: ${state.channels.instagramHandle || 'Not configured'}`}
             </span>
           </div>
           {lastReceipt && onOpenInbox && (
