@@ -527,6 +527,34 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
     }
   }, [getAuthHeaders]);
 
+  // Keep agent/admin ticket queues current when customers submit through the public portal.
+  // Poll only the ticket collection so background refreshes do not overwrite unrelated local edits.
+  useEffect(() => {
+    if (!isAuthenticated) return;
+    let active = true;
+    const syncTickets = async () => {
+      if (document.visibilityState === 'hidden' || !authTokenRef.current) return;
+      try {
+        const res = await fetch('/api/tickets?limit=200', { headers: getAuthHeaders(false) });
+        if (!res.ok) return;
+        const json = (await res.json()) as { data?: Ticket[] };
+        if (!active || !Array.isArray(json.data)) return;
+        setState((prev) => ({ ...prev, tickets: json.data! }));
+      } catch {
+        // A transient polling failure must not interrupt agent work.
+      }
+    };
+    void syncTickets();
+    const timer = window.setInterval(() => void syncTickets(), 12000);
+    const onVisible = () => { if (document.visibilityState === 'visible') void syncTickets(); };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
+  }, [isAuthenticated, getAuthHeaders]);
+
   // Initial unauthenticated boot check: only inspects /api/auth/status (never leaks workspace data)
   useEffect(() => {
     let active = true;
@@ -2137,7 +2165,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
 
         const res = await fetch('/api/omnichannel/inbound', {
           method: 'POST',
-          headers: { 'content-type': 'application/json' },
+          headers: getAuthHeaders(true),
           body: JSON.stringify(input),
         });
         const json = (await res.json()) as {
